@@ -1,0 +1,73 @@
+From e008eb3a954668bffe3cd98de8b10eb5c3a05516 Mon Sep 17 00:00:00 2001
+From: WuGuangyao <wuguangyao@huawei.com>
+Date: Mon, 6 Jan 2025 21:04:49 +0800
+Subject: [PATCH] internal/platform: use external link when ohos using cgo
+
+For [#29](https://gitcode.com/openharmony-sig/ohos_golang_go/issues/29)
+
+Signed-off-by: LuJing <lujing63@h-partners.com>
+---
+ src/cmd/dist/build.go              | 22 ++++++++++++----------
+ src/internal/platform/supported.go |  2 ++
+ 2 files changed, 14 insertions(+), 10 deletions(-)
+
+diff --git a/src/cmd/dist/build.go b/src/cmd/dist/build.go
+index da585854c1cface7ce0ed2da44c2d2edcfb2744f..902b7b66c594f1220ad880673b8c7b74491863ff 100644
+--- a/src/cmd/dist/build.go
++++ b/src/cmd/dist/build.go
+@@ -331,8 +331,8 @@ func compilerEnv(envName, def string) map[string]string {
+ // clangos lists the operating systems where we prefer clang to gcc.
+ var clangos = []string{
+ 	"darwin", "ios", // macOS 10.9 and later require clang
+-	"freebsd", // FreeBSD 10 and later do not ship gcc
+-	"openbsd", // OpenBSD ships with GCC 4.2, which is now quite old.
++	"freebsd",     // FreeBSD 10 and later do not ship gcc
++	"openbsd",     // OpenBSD ships with GCC 4.2, which is now quite old.
+ 	"openharmony", // openharmony default CC is clang.
+ }
+ 
+@@ -650,6 +650,8 @@ func mustLinkExternal(goos, goarch string, cgoEnabled bool) bool {
+ 			// set up by the dynamic linker, so internal cgo linking
+ 			// doesn't work. Test case is "go test runtime/cgo".
+ 			return true
++		case "openharmony":
++			return true
+ 		}
+ 	}
+ 
+@@ -1835,14 +1837,14 @@ var broken = map[string]bool{
+ 
+ // List of platforms which are first class ports. See go.dev/issue/38874.
+ var firstClass = map[string]bool{
+-	"darwin/amd64":  true,
+-	"darwin/arm64":  true,
+-	"linux/386":     true,
+-	"linux/amd64":   true,
+-	"linux/arm":     true,
+-	"linux/arm64":   true,
+-	"windows/386":   true,
+-	"windows/amd64": true,
++	"darwin/amd64":      true,
++	"darwin/arm64":      true,
++	"linux/386":         true,
++	"linux/amd64":       true,
++	"linux/arm":         true,
++	"linux/arm64":       true,
++	"windows/386":       true,
++	"windows/amd64":     true,
+ 	"openharmony/arm64": true,
+ }
+ 
+diff --git a/src/internal/platform/supported.go b/src/internal/platform/supported.go
+index 27653b199414523ceb551990b59b83cce4559e7d..c2b2e1ec2e49a0d6525c0b5db54d770313b407ee 100644
+--- a/src/internal/platform/supported.go
++++ b/src/internal/platform/supported.go
+@@ -110,6 +110,8 @@ func MustLinkExternal(goos, goarch string, withCgo bool) bool {
+ 			// set up by the dynamic linker, so internal cgo linking
+ 			// doesn't work. Test case is "go test runtime/cgo".
+ 			return true
++		case "openharmony":
++			return true
+ 		}
+ 	}
+ 

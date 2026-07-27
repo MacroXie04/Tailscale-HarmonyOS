@@ -1,0 +1,23 @@
+From f32dee9efffef4b7a1b615319611ce8c1d3140b2 Mon Sep 17 00:00:00 2001
+From: Hongzhe Xie <111697797+MacroXie04@users.noreply.github.com>
+Date: Tue, 28 Jul 2026 03:40:36 +0800
+Subject: [PATCH 6/7] go1.26: harden musl proc file descriptor handling
+
+Treat descriptor 0 as a valid open result when reading procfs during c-shared startup. This fixes a donor bug without broadening the experimental target claim.
+---
+ src/runtime/runtime1.go | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/runtime/runtime1.go b/src/runtime/runtime1.go
+index 8b571e39b38b146d1255c1c1311a80821c06e9a8..7f3a62229946f212ffeff061ecd1a9bb36e52ca2 100644
+--- a/src/runtime/runtime1.go
++++ b/src/runtime/runtime1.go
+@@ -139,7 +139,7 @@ func goenvs_musl() {
+ // Note: This function will return nil if the file cannot be opened.
+ func readNullTerminatedStringsFromFile(path []byte) []string {
+ 	fd := open(&path[0], 0 /* O_RDONLY */, 0)
+-	if fd <= 0 {
++	if fd < 0 {
+ 		return nil
+ 	}
+ 

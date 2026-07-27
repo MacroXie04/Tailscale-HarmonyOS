@@ -1,0 +1,26 @@
+From 38d261248b0948b5e40bdaf43535bcd93c482400 Mon Sep 17 00:00:00 2001
+From: LuJingl30079059 <lujing63@h-partners.com>
+Date: Thu, 11 Sep 2025 11:00:05 +0800
+Subject: [PATCH] cmd/link: prefer to use the path specified by the AR
+ enviroment variable as the path of the ar command.
+
+For [#37](https://gitcode.com/openharmony-sig/ohos_golang_go/issues/37)
+
+Signed-off-by: LuJing<lujing63@h-partners.com>
+---
+ src/cmd/link/internal/ld/lib.go | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/cmd/link/internal/ld/lib.go b/src/cmd/link/internal/ld/lib.go
+index 7adb23f9a1aa0a086375d9abe2c7c110e618628a..97eab777e6f23e25c268e26ec45d179defff6a4c 100644
+--- a/src/cmd/link/internal/ld/lib.go
++++ b/src/cmd/link/internal/ld/lib.go
+@@ -1378,7 +1378,7 @@ func (ctxt *Link) archive() {
+ 
+ 	if *flagExtar == "" {
+ 		if extar := os.Getenv("AR"); extar != "" {
+-			*flagExtar = "ar"
++			*flagExtar = extar
+ 		} else {
+ 			const printProgName = "--print-prog-name=ar"
+ 			cc := ctxt.extld()

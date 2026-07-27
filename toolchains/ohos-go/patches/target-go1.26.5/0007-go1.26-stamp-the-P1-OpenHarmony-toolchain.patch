@@ -1,0 +1,18 @@
+From eca9273bf4e407aeb54b2475fc2357ed3529ffa7 Mon Sep 17 00:00:00 2001
+From: Hongzhe Xie <111697797+MacroXie04@users.noreply.github.com>
+Date: Tue, 28 Jul 2026 03:41:06 +0800
+Subject: [PATCH 7/7] go1.26: stamp the P1 OpenHarmony toolchain
+
+Identify the source-built experimental toolchain as go1.26.5-ohos-p1 so build and runtime diagnostics cannot be mistaken for stock Go.
+---
+ VERSION | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/VERSION b/VERSION
+index 9b642ac23a6b1ef47713901720fb8d2b41139eda..5d96b91a1cc3e3cc97d43d816a93f8b616444b56 100644
+--- a/VERSION
++++ b/VERSION
+@@ -1,2 +1,2 @@
+-go1.26.5
++go1.26.5-ohos-p1
+ time 2026-07-01T21:24:27Z

@@ -1,0 +1,8 @@
+0001-go1.26-add-openharmony-arm64-target-metadata.patch
+0002-go1.26-port-OHOS-runtime-and-musl-c-shared-startup.patch
+0003-go1.26-port-arm64-general-dynamic-TLS-for-c-shared.patch
+0004-go1.26-prefer-the-libc-resolver-on-OpenHarmony.patch
+0005-go1.26-keep-openharmony-target-experimental.patch
+0006-go1.26-harden-musl-proc-file-descriptor-handling.patch
+0007-go1.26-stamp-the-P1-OpenHarmony-toolchain.patch
+0008-go1.26-omit-donor-buildmode-shared-relocation-extens.patch

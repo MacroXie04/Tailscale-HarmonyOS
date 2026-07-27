@@ -1,0 +1,570 @@
+From 56e5a7451323cc4084d20ab7c25c349fe3b91f75 Mon Sep 17 00:00:00 2001
+From: Tailscale HarmonyOS Contributors <noreply@example.invalid>
+Date: Tue, 28 Jul 2026 03:36:01 +0800
+Subject: [PATCH 2/7] go1.26: port OHOS runtime and musl c-shared startup
+
+Add the OpenHarmony arm64 shared-library entry point, Linux/musl runtime selection, external-link handling, environment recovery, signal/runtime metadata, and 39-bit heap layout. Adapt Go 1.26 getGodebugEarly to return (value, found) and strip the GODEBUG prefix; this replaces the donor return signature that no longer compiles. The Go runtime remains process-lifetime and target signal/TLS behavior is not device verified.
+---
+ src/cmd/link/internal/ld/lib.go         | 96 ++++++++++++++++++++++---
+ src/os/file_unix.go                     |  2 +-
+ src/runtime/cgo/callbacks_musl_linux.go | 23 ++++++
+ src/runtime/cgo/gcc_musl_linux.c        | 29 ++++++++
+ src/runtime/extern.go                   |  2 +
+ src/runtime/malloc.go                   |  2 +-
+ src/runtime/os_linux.go                 | 42 +++++++----
+ src/runtime/proc.go                     | 14 ++++
+ src/runtime/rt0_openharmony_arm64.s     | 64 +++++++++++++++++
+ src/runtime/runtime1.go                 | 81 ++++++++++++++++++++-
+ src/runtime/runtime2.go                 |  3 +
+ 11 files changed, 334 insertions(+), 24 deletions(-)
+ create mode 100644 src/runtime/cgo/callbacks_musl_linux.go
+ create mode 100644 src/runtime/cgo/gcc_musl_linux.c
+ create mode 100644 src/runtime/rt0_openharmony_arm64.s
+
+diff --git a/src/cmd/link/internal/ld/lib.go b/src/cmd/link/internal/ld/lib.go
+index 1427f9c7bc62dcca2a257d88442aba3b9aeaa349..eb3f73f9dc91efd98df06333a80bf879e7728eb2 100644
+--- a/src/cmd/link/internal/ld/lib.go
++++ b/src/cmd/link/internal/ld/lib.go
+@@ -487,7 +487,7 @@ func (ctxt *Link) extld() []string {
+ 		// This only matters when link tool is called directly without explicit -extld,
+ 		// go tool already passes the correct linker in other cases.
+ 		switch buildcfg.GOOS {
+-		case "darwin", "freebsd", "openbsd":
++		case "darwin", "freebsd", "openbsd", "openharmony":
+ 			flagExtld = []string{"clang"}
+ 		default:
+ 			flagExtld = []string{"gcc"}
+@@ -1381,11 +1381,15 @@ func (ctxt *Link) archive() {
+ 	exitIfErrors()
+ 
+ 	if *flagExtar == "" {
+-		const printProgName = "--print-prog-name=ar"
+-		cc := ctxt.extld()
+-		*flagExtar = "ar"
+-		if linkerFlagSupported(ctxt.Arch, cc[0], "", printProgName) {
+-			*flagExtar = ctxt.findExtLinkTool("ar")
++		if extar := os.Getenv("AR"); extar != "" {
++			*flagExtar = extar
++		} else {
++			const printProgName = "--print-prog-name=ar"
++			cc := ctxt.extld()
++			*flagExtar = "ar"
++			if linkerFlagSupported(ctxt.Arch, cc[0], "", printProgName) {
++				*flagExtar = ctxt.findExtLinkTool("ar")
++			}
+ 		}
+ 	}
+ 
+@@ -1694,7 +1698,13 @@ func (ctxt *Link) hostlink() {
+ 		// from the beginning of the section (like sym.STYPE).
+ 		argv = append(argv, "-Wl,-z,nocopyreloc")
+ 
+-		if buildcfg.GOOS == "android" {
++		// On ohos, since RTLD_GLOBAL is ignored by dlopen since it's following bionic, so need set to .dynamic
++		// https://github.com/bminor/glibc/blob/895ef79e04a953cac1493863bcae29ad85657ee1/elf/elf.h#L960
++		if buildcfg.GOOS == "openharmony" {
++			argv = append(argv, "-Wl,-z,global")
++		}
++
++		if buildcfg.GOOS == "android" || buildcfg.GOOS == "openharmony" {
+ 			// Use lld to avoid errors from default linker (issue #38838)
+ 			altLinker = "lld"
+ 		}
+@@ -2587,6 +2597,10 @@ func readnote(f *elf.File, name []byte, typ int32) ([]byte, error) {
+ 		if sect.Type != elf.SHT_NOTE {
+ 			continue
+ 		}
++		if sect.Name == ".note.ohos.ident" {
++			continue // If the field is .note.ohos.ident, skip the field and do not parse it.
++		}
++
+ 		r := sect.Open()
+ 		for {
+ 			var namesize, descsize, noteType int32
+@@ -2744,6 +2758,10 @@ func ldshlibsyms(ctxt *Link, shlib string) {
+ 			sname := l.SymName(s)
+ 			if strings.HasPrefix(sname, "type:") && !strings.HasPrefix(sname, "type:.") {
+ 				su.SetData(readelfsymboldata(ctxt, f, &elfsym))
++				if elfsym.Value != 0 {
++					// record the symbol value in shlib.
++					l.SetShlibSymValue(s, elfsym.Value)
++				}
+ 			}
+ 		}
+ 
+@@ -2825,7 +2843,69 @@ func ldshlibsyms(ctxt *Link, shlib string) {
+ 		relocTarget[off] = syms[idx-1].Name
+ 	}
+ 
+-	ctxt.Shlibs = append(ctxt.Shlibs, Shlib{Path: libpath, Hash: hash, Deps: deps, File: f, symAddr: symAddr, relocTarget: relocTarget})
++	addendMap := getRelocAddendMapShlib(f, libpath)
++	ctxt.Shlibs = append(ctxt.Shlibs, Shlib{Path: libpath, Hash: hash, Deps: deps, File: f, symAddr: symAddr, relocTarget: relocTarget, addendMap: addendMap})
++}
++
++// getRelocAddendMapShlib generate a map.
++// key is r_offset, value is r_addend.
++// Reference to debug.(*elf).applyRelocations().
++func getRelocAddendMapShlib(f *elf.File, libpath string) map[uint64]int64 {
++	switch {
++	case f.Class == elf.ELFCLASS64 && f.Machine == elf.EM_AARCH64:
++		return getRelocAddendMapShlibARM64(f, libpath)
++	default:
++		// not implement of others
++	}
++	return nil
++}
++
++func getRelocAddendMapShlibARM64(f *elf.File, libpath string) map[uint64]int64 {
++	addendMap := make(map[uint64]int64)
++	for _, sect := range f.Sections {
++		if sect.Type != elf.SHT_RELA {
++			// not implement for elf.SHT_REL
++			continue
++		}
++		sectData, err := sect.Data()
++		if err != nil {
++			log.Fatalf("malformed shlib %s, cannot read rela data from sect %s",
++				libpath, sect.Name)
++		}
++		entSize := 24
++		if len(sectData)%entSize != 0 {
++			log.Fatalf("malformed shlib %s, sect %s size=%d",
++				libpath, sect.Name, len(sectData))
++		}
++		relocsNum := len(sectData) / entSize
++		b := bytes.NewReader(sectData)
++		var rela elf.Rela64
++
++		for j := 0; j < relocsNum; j++ {
++			err := binary.Read(b, f.ByteOrder, &rela)
++			if err != nil {
++				log.Fatalf("malformed shlib %s, read rela data failed from sect %s",
++					libpath, sect.Name)
++			}
++			symNo := rela.Info >> 32
++			t := elf.R_AARCH64(rela.Info & 0xffff)
++			if symNo != 0 {
++				// not implement for symNo != 0
++				continue
++			}
++			switch t {
++			case elf.R_AARCH64_RELATIVE:
++				if v, ok := addendMap[rela.Off]; ok {
++					log.Printf("Warning: offset already existed, offset=%d, addend=%d, new addend=%d\n",
++						rela.Off, v, rela.Addend)
++				}
++				addendMap[rela.Off] = rela.Addend
++			default:
++				// not implement of other types
++			}
++		}
++	}
++	return addendMap
+ }
+ 
+ func addsection(ldr *loader.Loader, arch *sys.Arch, seg *sym.Segment, name string, rwx int) *sym.Section {
+diff --git a/src/os/file_unix.go b/src/os/file_unix.go
+index 6f9cab788b556005ff4ced5e62b9dd6ac5c5ce14..5261711835d1edf0e1e7539d32c82129aefd5697 100644
+--- a/src/os/file_unix.go
++++ b/src/os/file_unix.go
+@@ -390,7 +390,7 @@ func Remove(name string) error {
+ func tempDir() string {
+ 	dir := Getenv("TMPDIR")
+ 	if dir == "" {
+-		if runtime.GOOS == "android" {
++		if runtime.GOOS == "android" || runtime.IsOpenharmony {
+ 			dir = "/data/local/tmp"
+ 		} else {
+ 			dir = "/tmp"
+diff --git a/src/runtime/cgo/callbacks_musl_linux.go b/src/runtime/cgo/callbacks_musl_linux.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6df1d6f483a5685e37f2d3e011cbce83f0bc2666
+--- /dev/null
++++ b/src/runtime/cgo/callbacks_musl_linux.go
+@@ -0,0 +1,23 @@
++// Copyright 2024 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build linux
++
++package cgo
++
++import _ "unsafe" // for go:linkname
++
++// x_cgo_is_musl returns 1 if the C library is musl.
++
++//go:cgo_import_static x_cgo_is_musl
++//go:linkname x_cgo_is_musl x_cgo_is_musl
++//go:linkname _cgo_is_musl _cgo_is_musl
++var x_cgo_is_musl byte
++var _cgo_is_musl = &x_cgo_is_musl
++
++//go:cgo_import_static x_cgo_get_environ
++//go:linkname x_cgo_get_environ x_cgo_get_environ
++//go:linkname _cgo_get_environ _cgo_get_environ
++var x_cgo_get_environ byte
++var _cgo_get_environ = &x_cgo_get_environ
+diff --git a/src/runtime/cgo/gcc_musl_linux.c b/src/runtime/cgo/gcc_musl_linux.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..7023a8775e55402f796f4a45a4ba09a4a2ed0165
+--- /dev/null
++++ b/src/runtime/cgo/gcc_musl_linux.c
+@@ -0,0 +1,29 @@
++// Copyright 2024 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build linux
++
++#include <stddef.h>
++
++extern char **environ;
++
++// x_cgo_is_musl reports whether the C library is musl.
++int x_cgo_is_musl() {
++	#if defined(__GLIBC__) || defined(__UCLIBC__)
++		return 0;
++	#else
++		return 1;
++	#endif
++}
++
++int x_cgo_get_environ(char ***env_ptr) {
++	if (env_ptr == NULL) {
++		return -1;
++	}
++	if (!environ) {
++		return -1;
++	}
++	*env_ptr = environ;
++	return 0;
++}
+diff --git a/src/runtime/extern.go b/src/runtime/extern.go
+index a9f97a1a04552561ecd0031e8cd1943324320a7c..a9bcfc0cf361153127822ec974a46478e59975c4 100644
+--- a/src/runtime/extern.go
++++ b/src/runtime/extern.go
+@@ -379,6 +379,8 @@ func Version() string {
+ // To view possible combinations of GOOS and GOARCH, run "go tool dist list".
+ const GOOS string = goos.GOOS
+ 
++const IsOpenharmony bool = goos.IsOpenharmony == 1
++
+ // GOARCH is the running program's architecture target:
+ // one of 386, amd64, arm, s390x, and so on.
+ const GOARCH string = goarch.GOARCH
+diff --git a/src/runtime/malloc.go b/src/runtime/malloc.go
+index 6a4ee5bd42007cfcf377901be3dc69d61b27c611..e21d7c767ac5e24103895af1fd76be6be649cbc7 100644
+--- a/src/runtime/malloc.go
++++ b/src/runtime/malloc.go
+@@ -210,7 +210,7 @@ const (
+ 	// to a 48-bit address space like every other arm64 platform.
+ 	//
+ 	// WebAssembly currently has a limit of 4GB linear memory.
+-	heapAddrBits = (_64bit*(1-goarch.IsWasm)*(1-goos.IsIos*goarch.IsArm64))*48 + (1-_64bit+goarch.IsWasm)*(32-(goarch.IsMips+goarch.IsMipsle)) + 40*goos.IsIos*goarch.IsArm64
++	heapAddrBits = (_64bit*(1-goarch.IsWasm)*(1-goos.IsIos*goarch.IsArm64)*(1-goos.IsOpenharmony*goarch.IsArm64))*48 + (1-_64bit+goarch.IsWasm)*(32-(goarch.IsMips+goarch.IsMipsle)) + 40*goos.IsIos*goarch.IsArm64 + 39*goos.IsOpenharmony*goarch.IsArm64
+ 
+ 	// maxAlloc is the maximum size of an allocation. On 64-bit,
+ 	// it's theoretically possible to allocate 1<<heapAddrBits bytes. On
+diff --git a/src/runtime/os_linux.go b/src/runtime/os_linux.go
+index 0474e6c90696cbe42a762407dea7cc1b2320c1b3..d8e9314fd1928b5d3e8a6878648154da1c18aec3 100644
+--- a/src/runtime/os_linux.go
++++ b/src/runtime/os_linux.go
+@@ -237,21 +237,25 @@ var auxvreadbuf [128]uintptr
+ func sysargs(argc int32, argv **byte) {
+ 	n := argc + 1
+ 
+-	// skip over argv, envp to get to auxv
+-	for argv_index(argv, n) != nil {
+-		n++
+-	}
++	// auxv on argv is not available on musl library/archive.
++	if !libmusl {
++		// skip over argv, envp to get to auxv
++		for argv_index(argv, n) != nil {
++			n++
++		}
+ 
+-	// skip NULL separator
+-	n++
++		// skip NULL separator
++		n++
+ 
+-	// now argv+n is auxv
+-	auxvp := (*[1 << 28]uintptr)(add(unsafe.Pointer(argv), uintptr(n)*goarch.PtrSize))
++		// now argv+n is auxv
++		auxvp := (*[1 << 28]uintptr)(add(unsafe.Pointer(argv), uintptr(n)*goarch.PtrSize))
+ 
+-	if pairs := sysauxv(auxvp[:]); pairs != 0 {
+-		auxv = auxvp[: pairs*2 : pairs*2]
+-		return
++		if pairs := sysauxv(auxvp[:]); pairs != 0 {
++			auxv = auxvp[: pairs*2 : pairs*2]
++			return
++		}
+ 	}
++
+ 	// In some situations we don't get a loader-provided
+ 	// auxv, such as when loaded as a library on Android.
+ 	// Fall back to /proc/self/auxv.
+@@ -369,9 +373,19 @@ func readRandom(r []byte) int {
+ }
+ 
+ func goenvs() {
++	if libmusl {
++		goenvs_musl()
++		return
++	}
+ 	goenvs_unix()
+ }
+ 
++//go:linkname _cgo_is_musl _cgo_is_musl
++var _cgo_is_musl unsafe.Pointer
++
++//go:linkname _cgo_get_environ _cgo_get_environ
++var _cgo_get_environ unsafe.Pointer
++
+ // Called to do synchronous initialization of Go code built with
+ // -buildmode=c-archive or -buildmode=c-shared.
+ // None of the Go runtime is initialized.
+@@ -379,6 +393,10 @@ func goenvs() {
+ //go:nosplit
+ //go:nowritebarrierrec
+ func libpreinit() {
++	libmusl = asmcgocall(_cgo_is_musl, nil) == 1
++	if libmusl {
++		asmcgocall(_cgo_get_environ, unsafe.Pointer(&muslEnviron))
++	}
+ 	initsig(true)
+ }
+ 
+@@ -544,7 +562,7 @@ func sysSigaction(sig uint32, new, old *sigactiont) {
+ 		//
+ 		// Just ignore the error in these case. There isn't
+ 		// anything we can do about it anyhow.
+-		if sig != 32 && sig != 33 && sig != 64 {
++		if sig != 32 && sig != 33 && sig != 64 && sig != 43 {
+ 			// Use system stack to avoid split stack overflow on ppc64/ppc64le.
+ 			systemstack(func() {
+ 				throw("sigaction failed")
+diff --git a/src/runtime/proc.go b/src/runtime/proc.go
+index 005c875cbf180198a4aa9123288b6daca27acbdd..83279dc623859e81a47c340fe79315dfdbbb3b7d 100644
+--- a/src/runtime/proc.go
++++ b/src/runtime/proc.go
+@@ -798,6 +798,20 @@ func getGodebugEarly() (string, bool) {
+ 		// Similar to goenv_unix but extracts the environment value for
+ 		// GODEBUG directly.
+ 		// TODO(moehrmann): remove when general goenvs() can be called before cpuinit()
++
++		// If the binary is an archive or a library, the operating system is Linux,
++		// and the system uses Musl, then read the environment variables from the
++		// /proc/self/environ file. Iterate over each null-terminated string read
++		// from the file. If any string has the specified prefix, return that string.
++		if libmusl {
++			for _, value := range readNullTerminatedStringsFromFile(procEnviron) {
++				if stringslite.HasPrefix(value, prefix) {
++					return value[len(prefix):], true
++				}
++			}
++			return "", true
++		}
++
+ 		n := int32(0)
+ 		for argv_index(argv, argc+1+n) != nil {
+ 			n++
+diff --git a/src/runtime/rt0_openharmony_arm64.s b/src/runtime/rt0_openharmony_arm64.s
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e01f93067c6fd1a75d0f9da7ad4f6cf85b6a91e
+--- /dev/null
++++ b/src/runtime/rt0_openharmony_arm64.s
+@@ -0,0 +1,63 @@
++// Copyright 2024 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++#include "textflag.h"
++#include "cgo/abi_arm64.h"
++
++TEXT _rt0_arm64_openharmony(SB),NOSPLIT|NOFRAME,$0
++	MOVD	0(RSP), R0	// argc
++	ADD	$8, RSP, R1	// argv
++	BL	main(SB)
++
++// When building with -buildmode=c-shared, this symbol is called when the shared
++// library is loaded.
++TEXT _rt0_arm64_openharmony_lib(SB),NOSPLIT,$184
++	// Preserve callee-save registers.
++	SAVE_R19_TO_R28(24)
++	SAVE_F8_TO_F15(104)
++
++	// Initialize g as null in case of using g later e.g. sigaction in cgo_sigaction.go
++	MOVD	ZR, g
++
++	MOVD	R0, _rt0_arm64_openharmony_lib_argc<>(SB)
++	MOVD	R1, _rt0_arm64_openharmony_lib_argv<>(SB)
++
++	// Synchronous initialization.
++	MOVD	$runtime·libpreinit(SB), R4
++	BL	(R4)
++
++	// Create a new thread to do the runtime initialization and return.
++	MOVD	_cgo_sys_thread_create(SB), R4
++	CBZ	R4, nocgo
++	MOVD	$_rt0_arm64_openharmony_lib_go(SB), R0
++	MOVD	$0, R1
++	SUB	$16, RSP		// reserve 16 bytes for sp-8 where fp may be saved.
++	BL	(R4)
++	ADD	$16, RSP
++	B	restore
++
++nocgo:
++	MOVD	$0x800000, R0                     // stacksize = 8192KB
++	MOVD	$_rt0_arm64_openharmony_lib_go(SB), R1
++	MOVD	R0, 8(RSP)
++	MOVD	R1, 16(RSP)
++	MOVD	$runtime·newosproc0(SB),R4
++	BL	(R4)
++
++restore:
++	// Restore callee-save registers.
++	RESTORE_R19_TO_R28(24)
++	RESTORE_F8_TO_F15(104)
++	RET
++
++TEXT _rt0_arm64_openharmony_lib_go(SB),NOSPLIT,$0
++	MOVD	_rt0_arm64_openharmony_lib_argc<>(SB), R0
++	MOVD	_rt0_arm64_openharmony_lib_argv<>(SB), R1
++	MOVD	$runtime·rt0_go(SB),R4
++	B       (R4)
++
++DATA _rt0_arm64_openharmony_lib_argc<>(SB)/8, $0
++GLOBL _rt0_arm64_openharmony_lib_argc<>(SB),NOPTR, $8
++DATA _rt0_arm64_openharmony_lib_argv<>(SB)/8, $0
++GLOBL _rt0_arm64_openharmony_lib_argv<>(SB),NOPTR, $8
+diff --git a/src/runtime/runtime1.go b/src/runtime/runtime1.go
+index 965ff8ab5167d5f106ed6d153ee883c150fca4b4..8b571e39b38b146d1255c1c1311a80821c06e9a8 100644
+--- a/src/runtime/runtime1.go
++++ b/src/runtime/runtime1.go
+@@ -26,6 +26,9 @@ const (
+ var traceback_cache uint32 = 2 << tracebackShift
+ var traceback_env uint32
+ 
++var procCmdline = []byte("/proc/self/cmdline\x00")
++var procEnviron = []byte("/proc/self/environ\x00")
++
+ // gotraceback returns the current traceback settings.
+ //
+ // If level is 0, suppress all tracebacks.
+@@ -53,8 +56,9 @@ func gotraceback() (level int32, all, crash bool) {
+ }
+ 
+ var (
+-	argc int32
+-	argv **byte
++	argc        int32
++	argv        **byte
++	muslEnviron **byte
+ )
+ 
+ // nosplit for use in linux startup sysargs.
+@@ -74,6 +78,13 @@ func goargs() {
+ 	if GOOS == "windows" {
+ 		return
+ 	}
++
++	// musl-linux library: Read argv from /proc/self/cmdline instead
++	if libmusl {
++		argslice = readNullTerminatedStringsFromFile(procCmdline)
++		return
++	}
++
+ 	argslice = make([]string, argc)
+ 	for i := int32(0); i < argc; i++ {
+ 		argslice[i] = gostringnocopy(argv_index(argv, i))
+@@ -95,6 +106,72 @@ func goenvs_unix() {
+ 	}
+ }
+ 
++func goenvs_musl() {
++	if muslEnviron != nil {
++		n := int32(0)
++		for argv_index(muslEnviron, n) != nil {
++			n++
++		}
++		envs = make([]string, n)
++		for i := int32(0); i < n; i++ {
++			envs[i] = gostring(argv_index(muslEnviron, i))
++		}
++		return
++	}
++
++	// Read envs from /proc/self/environ instead
++	envs = readNullTerminatedStringsFromFile(procEnviron)
++}
++
++// readNullTerminatedStringsFromFile reads a file specified by the given path
++// and returns a slice of strings. Each string in the slice is null-terminated
++// in the file.
++//
++// Parameters:
++// - path: A null-terminated byte slice representing the file path.
++//
++// Returns:
++// - A slice of strings read from the file, where each string is null-terminated.
++//
++// It opens the file, reads its contents in chunks,
++// and parses the data into a slice of strings based on null-termination.
++//
++// Note: This function will return nil if the file cannot be opened.
++func readNullTerminatedStringsFromFile(path []byte) []string {
++	fd := open(&path[0], 0 /* O_RDONLY */, 0)
++	if fd <= 0 {
++		return nil
++	}
++
++	// Read the file.
++	var data []byte
++	var buf [1024]byte
++	for {
++		n := read(fd, noescape(unsafe.Pointer(&buf[0])), int32(unsafe.Sizeof(buf)))
++		if n <= 0 { // EOF
++			break
++		}
++		data = append(data, buf[:n]...)
++	}
++
++	// Parse the data into a slice of strings.
++	var start int
++	var result = make([]string, 0, 8)
++	for i := 0; i < len(data); i++ {
++		if data[i] == 0 { // null-termination
++			if i > start {
++				result = append(result, gostring(&data[start:i][0]))
++			} else {
++				result = append(result, "")
++			}
++			start = i + 1
++		}
++	}
++
++	closefd(fd)
++	return result
++}
++
+ func environ() []string {
+ 	return envs
+ }
+diff --git a/src/runtime/runtime2.go b/src/runtime/runtime2.go
+index be33932b24d16010920a8f9abb97e87c121ec49f..4b5a9e9d02d13d34b9bb29b8073677273e16b77c 100644
+--- a/src/runtime/runtime2.go
++++ b/src/runtime/runtime2.go
+@@ -1501,6 +1501,9 @@ var (
+ 	isarchive bool // -buildmode=c-archive
+ )
+ 
++// libmusl is set if the Go archive/library is linked against linux musl libc.
++var libmusl bool  // set by os_linux libpreinit
++
+ // Must agree with internal/buildcfg.FramePointerEnabled.
+ const framepointer_enabled = GOARCH == "amd64" || GOARCH == "arm64"
+ 

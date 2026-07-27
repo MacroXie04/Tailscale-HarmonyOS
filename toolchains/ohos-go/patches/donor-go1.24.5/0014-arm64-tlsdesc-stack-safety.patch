@@ -1,0 +1,30 @@
+From 5e6fbe7cd76a3676fe1a89a920d04842d35a13e3 Mon Sep 17 00:00:00 2001
+From: LuJingl30079059 <lujing63@h-partners.com>
+Date: Fri, 12 Sep 2025 10:51:14 +0800
+Subject: [PATCH] runtime: move SP to makesure __tlsdesc-stub does not
+ overwrite FP saved at SP-8
+
+For: [#39](https://gitcode.com/openharmony-sig/ohos_golang_go/issues/39)
+
+Signed-off-by: LuJing<lujing63@h-partners.com>
+---
+ src/runtime/tls_arm64.h | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/runtime/tls_arm64.h b/src/runtime/tls_arm64.h
+index d21d2bdff38368e90963769ef5e62c3c0051bc14..90226f6839d357e6b0ce30e5ef1eb86bcb0d82cf 100644
+--- a/src/runtime/tls_arm64.h
++++ b/src/runtime/tls_arm64.h
+@@ -61,9 +61,12 @@
+ // The result is returned in R0, and this macro is assumed to be used by functions
+ // without stack frame, so we clobber R25 (to temporarily keep the return address)
+ // and R27 (address of the __tlsdesc-stub).
++// Move SP to make sure __tlsdesc-stub does not overwrite FP saved at SP-8.
+ #define LOAD_TLS_G_R0 \
+     MOVD LR, R25 \
++    SUB $16, RSP \
+     MOVD runtime·tls_g(SB), R0 \
++    ADD $16, RSP \
+     MOVD R25, LR
+ #else
+ // Get TLS variable's offset (using initial exec or local exec TLS model) from

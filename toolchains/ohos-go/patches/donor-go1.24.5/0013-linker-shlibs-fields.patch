@@ -1,0 +1,25 @@
+From c84edb6fa760fb2867d908944c4a2955d5d1006d Mon Sep 17 00:00:00 2001
+From: LuJingl30079059 <lujing63@h-partners.com>
+Date: Thu, 11 Sep 2025 15:37:12 +0800
+Subject: [PATCH] cmd/link: add missing fields in Shlibs
+
+For: [#38](https://gitcode.com/openharmony-sig/ohos_golang_go/issues/38)
+
+Signed-off-by: LuJing<lujing63@h-partners.com>
+---
+ src/cmd/link/internal/ld/lib.go | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/cmd/link/internal/ld/lib.go b/src/cmd/link/internal/ld/lib.go
+index 97eab777e6f23e25c268e26ec45d179defff6a4c..0ad76c59722842aa82f51f864ee713b52784c332 100644
+--- a/src/cmd/link/internal/ld/lib.go
++++ b/src/cmd/link/internal/ld/lib.go
+@@ -2775,7 +2775,7 @@ func ldshlibsyms(ctxt *Link, shlib string) {
+ 	}
+ 
+ 	addendMap := getRelocAddendMapShlib(f, libpath)
+-	ctxt.Shlibs = append(ctxt.Shlibs, Shlib{Path: libpath, Hash: hash, Deps: deps, File: f, addendMap: addendMap})
++	ctxt.Shlibs = append(ctxt.Shlibs, Shlib{Path: libpath, Hash: hash, Deps: deps, File: f, symAddr: symAddr, relocTarget: relocTarget, addendMap: addendMap})
+ }
+ 
+ // getRelocAddendMapShlib generate a map.

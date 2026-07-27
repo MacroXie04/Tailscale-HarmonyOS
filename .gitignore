@@ -21,6 +21,10 @@ node_modules/
 oh_modules/
 .ohpm/
 
+# Source-built toolchains and fetched source trees
+.cache/toolchains/
+.local/toolchains/
+
 # Native host-test products and diagnostics
 out/
 cmake-build-*/

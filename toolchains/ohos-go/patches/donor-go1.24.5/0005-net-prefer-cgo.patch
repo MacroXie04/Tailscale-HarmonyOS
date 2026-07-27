@@ -1,0 +1,29 @@
+From dbfe73feb913d0b51c882aebad975621aff8b7e1 Mon Sep 17 00:00:00 2001
+From: WuGuangyao <wuguangyao@huawei.com>
+Date: Mon, 6 Jan 2025 21:09:06 +0800
+Subject: [PATCH] net: set preferCgo=true for openharmony
+
+For [#30](https://gitcode.com/openharmony-sig/ohos_golang_go/issues/30)
+
+Signed-off-by: LuJing <lujing63@h-partners.com>
+---
+ src/net/conf.go | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/net/conf.go b/src/net/conf.go
+index 92c5618d1ec2217ff50bdffe38a63d5b19773ed6..b6ae62048e21530c5f8cdc719ce4148599a0d704 100644
+--- a/src/net/conf.go
++++ b/src/net/conf.go
+@@ -185,6 +185,12 @@ func goosPrefersCgo() bool {
+ 	case "android":
+ 		return true
+ 
++	case "linux":
++		if runtime.IsOpenharmony {
++			return true
++		}
++		return false
++
+ 	default:
+ 		return false
+ 	}

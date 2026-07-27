@@ -1,0 +1,284 @@
+From 252a60868271c3c35be661b0fcd8c6bc3597d9d4 Mon Sep 17 00:00:00 2001
+From: lycodestore1 <wuguangyao@huawei.com>
+Date: Tue, 19 Aug 2025 11:09:52 +0800
+Subject: [PATCH] cmd/link: read gcdata address from relocation info in shlib
+
+For #27
+
+Signed-off-by:LuJinglujing63@h-partners.com
+
+Co-authored-by: WuGuangyao<wuguangyao@huawei.com>
+---
+ .../testshared/testdata/gcdata/main/main.go   | 11 +++
+ .../testshared/testdata/gcdata/p/p.go         |  4 ++
+ src/cmd/link/internal/ld/decodesym.go         | 52 +++++++++++++-
+ src/cmd/link/internal/ld/lib.go               | 68 ++++++++++++++++++-
+ src/cmd/link/internal/ld/link.go              |  3 +
+ src/cmd/link/internal/loader/loader.go        | 15 ++++
+ 6 files changed, 150 insertions(+), 3 deletions(-)
+
+diff --git a/src/cmd/cgo/internal/testshared/testdata/gcdata/main/main.go b/src/cmd/cgo/internal/testshared/testdata/gcdata/main/main.go
+index 394862fd94cbf208858972f3f340d5db4c23bc40..a003040a51ff7cfb21787a4a7a700dd4a6e3cb74 100644
+--- a/src/cmd/cgo/internal/testshared/testdata/gcdata/main/main.go
++++ b/src/cmd/cgo/internal/testshared/testdata/gcdata/main/main.go
+@@ -19,12 +19,17 @@ import (
+ )
+ 
+ var x p.T
++var y p.BT
+ 
+ func main() {
+ 	for i := range x {
+ 		x[i] = new(int)
+ 		*x[i] = 12345
+ 	}
++	for i := range y {
++		y[i] = new(int)
++		*y[i] = 12345
++	}
+ 	runtime.GC()
+ 	runtime.GC()
+ 	runtime.GC()
+@@ -34,4 +39,10 @@ func main() {
+ 			panic("FAIL")
+ 		}
+ 	}
++	for i := range y {
++		if *y[i] != 12345 {
++			fmt.Printf("y[%d] == %d, want 12345\n", i, *y[i])
++			panic("FAIL")
++		}
++	}
+ }
+diff --git a/src/cmd/cgo/internal/testshared/testdata/gcdata/p/p.go b/src/cmd/cgo/internal/testshared/testdata/gcdata/p/p.go
+index 1fee75429efe9da9af62708bfec739698bed32a9..edd687707c1cbc81019d006ea4002f66f4f29651 100644
+--- a/src/cmd/cgo/internal/testshared/testdata/gcdata/p/p.go
++++ b/src/cmd/cgo/internal/testshared/testdata/gcdata/p/p.go
+@@ -5,3 +5,7 @@
+ package p
+ 
+ type T [10]*int
++
++// Test for gcprog case, it's Type.PtrBytes should be large than 128*1024
++// see src/cmd/compile/internal/reflectdata/reflectdata.dgcsym
++type BT [128*1024/8+8]*int
+diff --git a/src/cmd/link/internal/ld/decodesym.go b/src/cmd/link/internal/ld/decodesym.go
+index 4d38ec1a776e2341b1bbfc8875f4d96b57ca4fba..e2c7977861d80d28217c8a4d966ec28e84b55193 100644
+--- a/src/cmd/link/internal/ld/decodesym.go
++++ b/src/cmd/link/internal/ld/decodesym.go
+@@ -218,10 +218,55 @@ func decodetypeStr(ldr *loader.Loader, arch *sys.Arch, symIdx loader.Sym) string
+ 	return str
+ }
+ 
++// decodetypeGcprogShlibByReloc get GCData Field's value in type descriptor.
++// s is the type descriptor symbol.
++func decodetypeGcprogShlibByReloc(ctxt *Link, s loader.Sym) (uint64, bool) {
++	getShlib := func(path string) *Shlib {
++		for i, shlib := range ctxt.Shlibs {
++			if shlib.Path == path {
++				return &ctxt.Shlibs[i]
++			}
++		}
++		return nil
++	}
++	shlib := getShlib(ctxt.loader.SymPkg(s))
++	if shlib == nil {
++		Exitf("cannot find shlib for s=%d, name=%s, sympkg=%s\n",
++			s, ctxt.loader.SymName(s), ctxt.loader.SymPkg(s))
++	}
++
++	if shlib.addendMap == nil {
++		return 0, false
++	}
++
++	// The value of type descriptor symbol is the address of its data.
++	dataStartAddr, ok := ctxt.loader.GetShlibSymValue(s)
++	if !ok {
++		log.Printf("Warning: GetShlibSymValue failed for s=%d, name=%s, sympkg=%s\n",
++			s, ctxt.loader.SymName(s), ctxt.loader.SymPkg(s))
++		return 0, false
++	}
++
++	// Get the address of GcData field in type descriptor's data.
++	gcDataFieldAddr := dataStartAddr + uint64(2*int32(ctxt.Arch.PtrSize)+8+1*int32(ctxt.Arch.PtrSize))
++
++	addend, ok := shlib.addendMap[gcDataFieldAddr]
++	if !ok || addend == 0 {
++		log.Printf("Warning: get addend failed for s=%d, name=%s, sympkg=%s, gcDataFieldAddr=0x%x\n",
++			s, ctxt.loader.SymName(s), ctxt.loader.SymPkg(s), gcDataFieldAddr)
++		return 0, false
++	}
++
++	return uint64(addend), ok
++}
++
+ func decodetypeGcmask(ctxt *Link, s loader.Sym) []byte {
+ 	if ctxt.loader.SymType(s) == sym.SDYNIMPORT {
+ 		symData := ctxt.loader.Data(s)
+-		addr := decodetypeGcprogShlib(ctxt, symData)
++		addr, ok := decodetypeGcprogShlibByReloc(ctxt, s)
++		if !ok {
++			addr = decodetypeGcprogShlib(ctxt, symData)
++		}
+ 		ptrdata := decodetypePtrdata(ctxt.Arch, symData)
+ 		sect := findShlibSection(ctxt, ctxt.loader.SymPkg(s), addr)
+ 		if sect != nil {
+@@ -248,7 +293,10 @@ func decodetypeGcmask(ctxt *Link, s loader.Sym) []byte {
+ func decodetypeGcprog(ctxt *Link, s loader.Sym) []byte {
+ 	if ctxt.loader.SymType(s) == sym.SDYNIMPORT {
+ 		symData := ctxt.loader.Data(s)
+-		addr := decodetypeGcprogShlib(ctxt, symData)
++		addr, ok := decodetypeGcprogShlibByReloc(ctxt, s)
++		if !ok {
++			addr = decodetypeGcprogShlib(ctxt, symData)
++		}
+ 		sect := findShlibSection(ctxt, ctxt.loader.SymPkg(s), addr)
+ 		if sect != nil {
+ 			// A gcprog is a 4-byte uint32 indicating length, followed by
+diff --git a/src/cmd/link/internal/ld/lib.go b/src/cmd/link/internal/ld/lib.go
+index 55ac1d6c6924590ab07948eda5439f2028448086..7adb23f9a1aa0a086375d9abe2c7c110e618628a 100644
+--- a/src/cmd/link/internal/ld/lib.go
++++ b/src/cmd/link/internal/ld/lib.go
+@@ -2689,6 +2689,10 @@ func ldshlibsyms(ctxt *Link, shlib string) {
+ 			sname := l.SymName(s)
+ 			if strings.HasPrefix(sname, "type:") && !strings.HasPrefix(sname, "type:.") {
+ 				su.SetData(readelfsymboldata(ctxt, f, &elfsym))
++				if elfsym.Value != 0 {
++					// record the symbol value in shlib.
++					l.SetShlibSymValue(s, elfsym.Value)
++				}
+ 			}
+ 		}
+ 
+@@ -2770,7 +2774,69 @@ func ldshlibsyms(ctxt *Link, shlib string) {
+ 		relocTarget[off] = syms[idx-1].Name
+ 	}
+ 
+-	ctxt.Shlibs = append(ctxt.Shlibs, Shlib{Path: libpath, Hash: hash, Deps: deps, File: f, symAddr: symAddr, relocTarget: relocTarget})
++	addendMap := getRelocAddendMapShlib(f, libpath)
++	ctxt.Shlibs = append(ctxt.Shlibs, Shlib{Path: libpath, Hash: hash, Deps: deps, File: f, addendMap: addendMap})
++}
++
++// getRelocAddendMapShlib generate a map.
++// key is r_offset, value is r_addend.
++// Reference to debug.(*elf).applyRelocations().
++func getRelocAddendMapShlib(f *elf.File, libpath string) map[uint64]int64 {
++	switch {
++	case f.Class == elf.ELFCLASS64 && f.Machine == elf.EM_AARCH64:
++		return getRelocAddendMapShlibARM64(f, libpath)
++	default:
++		// not implement of others
++	}
++	return nil
++}
++
++func getRelocAddendMapShlibARM64(f *elf.File, libpath string) map[uint64]int64 {
++	addendMap := make(map[uint64]int64)
++	for _, sect := range f.Sections {
++		if sect.Type != elf.SHT_RELA {
++			// not implement for elf.SHT_REL
++			continue
++		}
++		sectData, err := sect.Data()
++		if err != nil {
++			log.Fatalf("malformed shlib %s, cannot read rela data from sect %s",
++				libpath, sect.Name)
++		}
++		entSize := 24
++		if len(sectData)%entSize != 0 {
++			log.Fatalf("malformed shlib %s, sect %s size=%d",
++				libpath, sect.Name, len(sectData))
++		}
++		relocsNum := len(sectData) / entSize
++		b := bytes.NewReader(sectData)
++		var rela elf.Rela64
++
++		for j := 0; j < relocsNum; j++ {
++			err := binary.Read(b, f.ByteOrder, &rela)
++			if err != nil {
++				log.Fatalf("malformed shlib %s, read rela data failed from sect %s",
++					libpath, sect.Name)
++			}
++			symNo := rela.Info >> 32
++			t := elf.R_AARCH64(rela.Info & 0xffff)
++			if symNo != 0 {
++				// not implement for symNo != 0
++				continue
++			}
++			switch t {
++			case elf.R_AARCH64_RELATIVE:
++				if v, ok := addendMap[rela.Off]; ok {
++					log.Printf("Warning: offset already existed, offset=%d, addend=%d, new addend=%d\n",
++						rela.Off, v, rela.Addend)
++				}
++				addendMap[rela.Off] = rela.Addend
++			default:
++				// not implement of other types
++			}
++		}
++	}
++	return addendMap
+ }
+ 
+ func addsection(ldr *loader.Loader, arch *sys.Arch, seg *sym.Segment, name string, rwx int) *sym.Section {
+diff --git a/src/cmd/link/internal/ld/link.go b/src/cmd/link/internal/ld/link.go
+index df1fc7feabac302a8440833c878ee0c5bdac5fff..0ec7d9e15acbabd59dfd7308bc82b36d680e13c5 100644
+--- a/src/cmd/link/internal/ld/link.go
++++ b/src/cmd/link/internal/ld/link.go
+@@ -54,6 +54,9 @@ type Shlib struct {
+ 	// address relocation with no addend. These were R_ADDR
+ 	// relocations when the shared library was built.
+ 	relocTarget map[uint64]string
++	// Only used for get r_addend in decodetypeGcprogShlibByReloc.
++	// key is r_offset, value is r_addend.
++	addendMap map[uint64]int64
+ }
+ 
+ // A relocation that applies to part of the shared library.
+diff --git a/src/cmd/link/internal/loader/loader.go b/src/cmd/link/internal/loader/loader.go
+index 988f743c24a59e302675e15d9c577391ee28d095..c76b659dcc64a74a915c36371dafd74ff2352c46 100644
+--- a/src/cmd/link/internal/loader/loader.go
++++ b/src/cmd/link/internal/loader/loader.go
+@@ -193,6 +193,8 @@ type Loader struct {
+ 	payloads     []*extSymPayload // contents of linker-materialized external syms
+ 	values       []int64          // symbol values, indexed by global sym index
+ 
++	shlibSymValues map[Sym]uint64 // record symbol values of shlib symbols
++
+ 	sects    []*sym.Section // sections
+ 	symSects []uint16       // symbol's section, index to sects array
+ 
+@@ -329,6 +331,7 @@ func NewLoader(flags uint32, reporter *ErrorReporter) *Loader {
+ 		attrCgoExportStatic:  make(map[Sym]struct{}),
+ 		deferReturnTramp:     make(map[Sym]bool),
+ 		extStaticSyms:        make(map[nameVer]Sym),
++		shlibSymValues:       make(map[Sym]uint64),
+ 		builtinSyms:          make([]Sym, nbuiltin),
+ 		flags:                flags,
+ 		errorReporter:        reporter,
+@@ -338,6 +341,15 @@ func NewLoader(flags uint32, reporter *ErrorReporter) *Loader {
+ 	return ldr
+ }
+ 
++func (l *Loader) SetShlibSymValue(s Sym, v uint64) {
++	l.shlibSymValues[s] = v
++}
++
++func (l *Loader) GetShlibSymValue(s Sym) (uint64, bool) {
++	v, ok := l.shlibSymValues[s]
++	return v, ok
++}
++
+ // Add object file r
+ func (l *Loader) addObj(pkg string, r *oReader) {
+ 	pkg = objabi.PathToPrefix(pkg) // the object file contains escaped package path
+@@ -2586,6 +2598,9 @@ func (l *Loader) CopySym(src, dst Sym) {
+ 	}
+ 	l.payloads[l.extIndex(dst)] = l.payloads[l.extIndex(src)]
+ 	l.SetSymPkg(dst, l.SymPkg(src))
++	if symValue, ok := l.GetShlibSymValue(src); ok {
++		l.SetShlibSymValue(dst, symValue)
++	}
+ 	// TODO: other attributes?
+ }
+ 

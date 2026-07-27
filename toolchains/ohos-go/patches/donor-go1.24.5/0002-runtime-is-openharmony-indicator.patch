@@ -1,0 +1,1247 @@
+From e7c7df5007ffbe47e578ad6fc0e80e24860aa53f Mon Sep 17 00:00:00 2001
+From: WuGuangyao <wuguangyao@huawei.com>
+Date: Sun, 5 Jan 2025 14:12:13 +0800
+Subject: [PATCH] all: use runtime.IsOpenharmony instead of
+ runtime.GOOS=="openharmony"
+
+Change the value of runtime.GOOS from "openharmony" to "linux" when
+target os is openharmony,so that we don't need to change runtime.GOOS ==
+"linux" to runtime.GOOS == "linux" || runtime.GOOS == "openharmony" for
+tens of thousands of existing Go open source projects.
+
+Add runtime.IsOpenharmony to specify openharmony.
+
+Signed-off-by:Lujing <lujing63@h-partners.com>
+---
+ api/go1.22.txt                                |  2 ++
+ src/cmd/api/main_test.go                      |  2 ++
+ src/cmd/cgo/internal/test/cgo_linux_test.go   |  2 +-
+ .../internal/testcarchive/carchive_test.go    |  2 +-
+ .../cgo/internal/testcshared/cshared_test.go  |  4 +--
+ .../internal/testsanitizers/cshared_test.go   |  3 ++-
+ .../compile/internal/loopvar/loopvar_test.go  | 10 ++++----
+ .../compile/internal/ssa/debug_lines_test.go  |  2 +-
+ src/cmd/compile/internal/ssa/fmahash_test.go  |  2 +-
+ src/cmd/dist/test.go                          |  6 +++--
+ src/cmd/go/go_test.go                         | 11 +++++---
+ src/cmd/go/internal/bug/bug.go                |  8 +++---
+ src/cmd/go/internal/cfg/cfg.go                | 10 ++++++--
+ src/cmd/go/internal/envcmd/env.go             |  6 ++++-
+ src/cmd/go/internal/generate/generate_test.go |  9 ++++++-
+ src/cmd/go/internal/load/pkg.go               |  6 ++++-
+ src/cmd/go/script_test.go                     |  4 +--
+ src/cmd/internal/bio/buf_mmap.go              |  2 +-
+ .../internal/bootstrap_test/reboot_test.go    |  6 ++++-
+ src/cmd/internal/script/conds.go              |  3 +++
+ src/cmd/internal/testdir/testdir_test.go      |  2 +-
+ src/cmd/link/elf_test.go                      |  2 +-
+ src/cmd/link/internal/ld/elf_test.go          |  2 +-
+ src/cmd/link/internal/ld/lib.go               |  2 +-
+ src/cmd/link/internal/ld/outbuf_test.go       |  2 +-
+ src/cmd/link/link_test.go                     |  4 +--
+ src/debug/gosym/pclntab_test.go               |  2 +-
+ src/go/build/build.go                         |  2 +-
+ src/go/build/gc.go                            |  3 +++
+ src/internal/coverage/cfile/emitdata_test.go  |  2 +-
+ src/internal/goos/gengoos.go                  |  6 ++++-
+ src/internal/goos/zgoos_openharmony.go        |  2 +-
+ src/internal/testenv/testenv.go               | 15 ++++++++---
+ src/internal/trace/trace_test.go              |  2 +-
+ src/net/http/cgi/host.go                      |  2 +-
+ src/net/http/fs_test.go                       |  2 +-
+ src/net/parse_test.go                         |  5 +++-
+ src/net/platform_test.go                      |  2 +-
+ src/net/unixsock_test.go                      |  4 +--
+ src/net/writev_test.go                        |  2 +-
+ src/os/executable_procfs.go                   |  2 +-
+ src/os/file_unix.go                           |  2 +-
+ src/os/os_test.go                             | 25 +++++++++++++++++--
+ src/os/removeall_test.go                      |  3 +--
+ src/os/timeout_test.go                        |  2 +-
+ src/os/user/user_test.go                      |  2 +-
+ src/runtime/crash_cgo_test.go                 | 11 ++++----
+ src/runtime/crash_unix_test.go                |  4 +--
+ src/runtime/ehooks_test.go                    |  2 +-
+ src/runtime/extern.go                         |  2 ++
+ src/runtime/heap_addr_bits_test.go            |  2 +-
+ src/runtime/metrics_test.go                   |  2 +-
+ src/runtime/pprof/pprof_rusage.go             |  2 +-
+ src/runtime/pprof/pprof_test.go               |  2 +-
+ src/runtime/pprof/proto_test.go               |  2 +-
+ src/runtime/proc.go                           |  4 +--
+ src/runtime/runtime1.go                       |  2 +-
+ src/runtime/runtime_test.go                   |  7 ++++++
+ src/runtime/signal_unix.go                    |  6 ++---
+ src/syscall/exec_linux_test.go                | 16 ++++++++++--
+ src/testing/benchmark.go                      |  6 ++++-
+ 61 files changed, 186 insertions(+), 85 deletions(-)
+
+diff --git a/api/go1.22.txt b/api/go1.22.txt
+index 55f21857bc5d642e2f468b4322ce5f8a411fe172..2b5e64e6da07ba5e59e06ed56b3a71b3dafb24dc 100644
+--- a/api/go1.22.txt
++++ b/api/go1.22.txt
+@@ -133,3 +133,5 @@ pkg syscall (linux-amd64-cgo), type SysProcAttr struct, PidFD *int #51246
+ pkg syscall (linux-arm), type SysProcAttr struct, PidFD *int #51246
+ pkg syscall (linux-arm-cgo), type SysProcAttr struct, PidFD *int #51246
+ pkg testing/slogtest, func Run(*testing.T, func(*testing.T) slog.Handler, func(*testing.T) map[string]interface{}) #61758
++pkg runtime, const IsOpenharmony bool #gitee/IBFOQM
++pkg runtime, const IsOpenharmony = false #gitee/IBFOQM
+diff --git a/src/cmd/api/main_test.go b/src/cmd/api/main_test.go
+index a0820c2274c4787f5cb6b99ca38b558df233c074..dfb7b28561d57b26528e9124730d429066058edc 100644
+--- a/src/cmd/api/main_test.go
++++ b/src/cmd/api/main_test.go
+@@ -328,6 +328,8 @@ func fileFeatures(filename string, needApproval bool) []string {
+ 			if !ok {
+ 				log.Printf("%s:%d: missing proposal approval\n", filename, i+1)
+ 				exitCode = 1
++			} else if strings.HasPrefix(approval, "gitee/") {
++				// gitee issue id is not pure number
+ 			} else {
+ 				_, err := strconv.Atoi(approval)
+ 				if err != nil {
+diff --git a/src/cmd/cgo/internal/test/cgo_linux_test.go b/src/cmd/cgo/internal/test/cgo_linux_test.go
+index 66068b45277299c97584be01d08c17401469f431..8916f8d33455ab44642bcedf5dc03ddcb1f7e8d4 100644
+--- a/src/cmd/cgo/internal/test/cgo_linux_test.go
++++ b/src/cmd/cgo/internal/test/cgo_linux_test.go
+@@ -23,7 +23,7 @@ func TestSetgidStress(t *testing.T) {
+ 		t.Skip("unsupported on Android")
+ 	}
+ 	// openharmony use musl libc and fixed in go1.23
+-	if runtime.GOOS == "openharmony" {
++	if runtime.IsOpenharmony {
+ 		t.Skip("setgid is broken with musl libc - go.dev/issue/39857")
+ 	}
+ 	testSetgidStress(t)
+diff --git a/src/cmd/cgo/internal/testcarchive/carchive_test.go b/src/cmd/cgo/internal/testcarchive/carchive_test.go
+index 843b404399402d4ddd3bbf400fc3818d73c72a66..4cdc144e533860dbba88e72306fb26d9299d7b61 100644
+--- a/src/cmd/cgo/internal/testcarchive/carchive_test.go
++++ b/src/cmd/cgo/internal/testcarchive/carchive_test.go
+@@ -34,7 +34,7 @@ import (
+ )
+ 
+ var globalSkip = func(t testing.TB) {
+-	if GOOS == "openharmony" {
++	if runtime.IsOpenharmony {
+ 		t.Skip("openharmony system use musllibc, runtime: c-archive builds fail with musllibc - go.dev/issue/13492")
+ 	}
+ }
+diff --git a/src/cmd/cgo/internal/testcshared/cshared_test.go b/src/cmd/cgo/internal/testcshared/cshared_test.go
+index d7da2232a05fb07b92a8ea74bce86b37e5086fef..f978626ad6cba36a131ebcc0a205eaebe400b262 100644
+--- a/src/cmd/cgo/internal/testcshared/cshared_test.go
++++ b/src/cmd/cgo/internal/testcshared/cshared_test.go
+@@ -26,7 +26,7 @@ import (
+ )
+ 
+ var globalSkip = func(t *testing.T) {
+-	if GOOS == "openharmony" {
++	if runtime.IsOpenharmony {
+ 		t.Skip("openharmony system use musllibc, runtime: c-shared builds fail with musllibc - go.dev/issue/13492")
+ 	}
+ }
+@@ -52,7 +52,7 @@ func testMain(m *testing.M) int {
+ 		globalSkip = func(t *testing.T) { t.Skip("short mode and $GO_BUILDER_NAME not set") }
+ 		return m.Run()
+ 	}
+-	if runtime.GOOS == "linux" || runtime.GOOS == "openharmony" {
++	if runtime.GOOS == "linux" {
+ 		if _, err := os.Stat("/etc/alpine-release"); err == nil {
+ 			globalSkip = func(t *testing.T) { t.Skip("skipping failing test on alpine - go.dev/issue/19938") }
+ 			return m.Run()
+diff --git a/src/cmd/cgo/internal/testsanitizers/cshared_test.go b/src/cmd/cgo/internal/testsanitizers/cshared_test.go
+index 60560ae8ec37f8297c41e86f21bdd6ef19d70a2e..1ef9816b11a3a04787f0daa9d5eb46f6222747d5 100644
+--- a/src/cmd/cgo/internal/testsanitizers/cshared_test.go
++++ b/src/cmd/cgo/internal/testsanitizers/cshared_test.go
+@@ -12,6 +12,7 @@ import (
+ 	"internal/testenv"
+ 	"os"
+ 	"os/exec"
++	"runtime"
+ 	"strings"
+ 	"testing"
+ )
+@@ -29,7 +30,7 @@ func TestShared(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 
+-	if GOOS == "openharmony" {
++	if runtime.IsOpenharmony {
+ 		t.Skip("openharmony system use musllibc, runtime: c-shared builds fail with musllibc - go.dev/issue/13492")
+ 	}
+ 
+diff --git a/src/cmd/compile/internal/loopvar/loopvar_test.go b/src/cmd/compile/internal/loopvar/loopvar_test.go
+index 8ade847cda276fcb2154154e5588757d6f2ea74d..df59497f7715acbdfe1121ef0550163a4c332e71 100644
+--- a/src/cmd/compile/internal/loopvar/loopvar_test.go
++++ b/src/cmd/compile/internal/loopvar/loopvar_test.go
+@@ -168,7 +168,7 @@ func countMatches(s, re string) int {
+ func TestLoopVarHashes(t *testing.T) {
+ 	// This behavior does not depend on Go version (1.21 or greater)
+ 	switch runtime.GOOS {
+-	case "linux", "darwin", "openharmony":
++	case "linux", "darwin":
+ 	default:
+ 		t.Skipf("Slow test, usually avoid it, os=%s not linux, openharmony or darwin", runtime.GOOS)
+ 	}
+@@ -229,7 +229,7 @@ func TestLoopVarHashes(t *testing.T) {
+ // TestLoopVarVersionEnableFlag checks for loopvar transformation enabled by command line flag (1.22).
+ func TestLoopVarVersionEnableFlag(t *testing.T) {
+ 	switch runtime.GOOS {
+-	case "linux", "darwin", "openharmony":
++	case "linux", "darwin":
+ 	default:
+ 		t.Skipf("Slow test, usually avoid it, os=%s not linux, openharmony or darwin", runtime.GOOS)
+ 	}
+@@ -268,7 +268,7 @@ func TestLoopVarVersionEnableFlag(t *testing.T) {
+ // TestLoopVarVersionEnableGoBuild checks for loopvar transformation enabled by go:build version (1.22).
+ func TestLoopVarVersionEnableGoBuild(t *testing.T) {
+ 	switch runtime.GOOS {
+-	case "linux", "darwin", "openharmony":
++	case "linux", "darwin":
+ 	default:
+ 		t.Skipf("Slow test, usually avoid it, os=%s not linux, openharmony or darwin", runtime.GOOS)
+ 	}
+@@ -307,7 +307,7 @@ func TestLoopVarVersionEnableGoBuild(t *testing.T) {
+ // TestLoopVarVersionDisableFlag checks for loopvar transformation DISABLED by command line version (1.21).
+ func TestLoopVarVersionDisableFlag(t *testing.T) {
+ 	switch runtime.GOOS {
+-	case "linux", "darwin", "openharmony":
++	case "linux", "darwin":
+ 	default:
+ 		t.Skipf("Slow test, usually avoid it, os=%s not linux, openharmony or darwin", runtime.GOOS)
+ 	}
+@@ -346,7 +346,7 @@ func TestLoopVarVersionDisableFlag(t *testing.T) {
+ // TestLoopVarVersionDisableGoBuild checks for loopvar transformation DISABLED by go:build version (1.21).
+ func TestLoopVarVersionDisableGoBuild(t *testing.T) {
+ 	switch runtime.GOOS {
+-	case "linux", "darwin", "openharmony":
++	case "linux", "darwin":
+ 	default:
+ 		t.Skipf("Slow test, usually avoid it, os=%s not linux, openharmony or darwin", runtime.GOOS)
+ 	}
+diff --git a/src/cmd/compile/internal/ssa/debug_lines_test.go b/src/cmd/compile/internal/ssa/debug_lines_test.go
+index 7a7180ec7bcb1c14cad33999885b36d5bf5e0031..830891e45e297915cc5a1c029f671422276048a2 100644
+--- a/src/cmd/compile/internal/ssa/debug_lines_test.go
++++ b/src/cmd/compile/internal/ssa/debug_lines_test.go
+@@ -52,7 +52,7 @@ func hasRegisterABI() bool {
+ }
+ 
+ func unixOnly(t *testing.T) {
+-	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" && runtime.GOOS != "openharmony" { // in particular, it could be windows.
++	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" { // in particular, it could be windows.
+ 		t.Skip("this test depends on creating a file with a wonky name, only works for sure on Linux, openharmony and Darwin")
+ 	}
+ }
+diff --git a/src/cmd/compile/internal/ssa/fmahash_test.go b/src/cmd/compile/internal/ssa/fmahash_test.go
+index 1d1a038dbd4b416da0db24db4bd622b49235ba66..5ebdc8493a7b025dbe254a73478f2e47c6023510 100644
+--- a/src/cmd/compile/internal/ssa/fmahash_test.go
++++ b/src/cmd/compile/internal/ssa/fmahash_test.go
+@@ -18,7 +18,7 @@ import (
+ // The test file is however a useful example of fused-vs-cascaded multiply-add.
+ func TestFmaHash(t *testing.T) {
+ 	switch runtime.GOOS {
+-	case "linux", "darwin", "openharmony":
++	case "linux", "darwin":
+ 	default:
+ 		t.Skipf("Slow test, usually avoid it, os=%s not linux, openharmony or darwin", runtime.GOOS)
+ 	}
+diff --git a/src/cmd/dist/test.go b/src/cmd/dist/test.go
+index 7a39e983be67c61ca8bdf55c2d2f1c0a103f2030..53e74df6fbf4ebe6fc78f664df9befb64066f9bf 100644
+--- a/src/cmd/dist/test.go
++++ b/src/cmd/dist/test.go
+@@ -1155,6 +1155,9 @@ func (t *tester) internalLink() bool {
+ 	if goos == "android" {
+ 		return false
+ 	}
++	if goos == "openharmony" {
++		return false
++	}
+ 	if goos == "ios" {
+ 		return false
+ 	}
+@@ -1286,8 +1289,7 @@ func (t *tester) registerCgoTests(heading string) {
+ 			}
+ 		}
+ 
+-	case os == "aix", os == "android", os == "dragonfly", os == "freebsd", os == "linux", os == "netbsd", os == "openbsd",
+-		os == "openharmony":
++	case os == "aix", os == "android", os == "dragonfly", os == "freebsd", os == "linux", os == "netbsd", os == "openbsd":
+ 		gt := cgoTest("external-g0", "test", "external", "")
+ 		gt.env = append(gt.env, "CGO_CFLAGS=-g0 -fdiagnostics-color")
+ 
+diff --git a/src/cmd/go/go_test.go b/src/cmd/go/go_test.go
+index 6707818bc2c16632e12f1e6b4160ede7d8221230..82891d8abcaab8c75b6cdf89b189860ee9e88306 100644
+--- a/src/cmd/go/go_test.go
++++ b/src/cmd/go/go_test.go
+@@ -64,6 +64,7 @@ var (
+ var (
+ 	goHostOS, goHostArch string
+ 	cgoEnabled           string // raw value from 'go env CGO_ENABLED'
++	goos                 string
+ )
+ 
+ // netTestSem is a semaphore limiting the number of tests that may use the
+@@ -239,6 +240,10 @@ func TestMain(m *testing.M) {
+ 		os.Setenv("TESTGO_GOHOSTARCH", goHostArch)
+ 
+ 		cgoEnabled = goEnv("CGO_ENABLED")
++		goos = runtime.GOOS
++		if runtime.IsOpenharmony {
++			goos = "openharmony"
++		}
+ 
+ 		// Duplicate the test executable into the path at testGo, for $PATH.
+ 		// If the OS supports symlinks, use them instead of copying bytes.
+@@ -363,7 +368,7 @@ func TestMain(m *testing.M) {
+ }
+ 
+ func isAlpineLinux() bool {
+-	if runtime.GOOS != "linux" && runtime.GOOS != "openharmony" {
++	if runtime.GOOS != "linux" {
+ 		return false
+ 	}
+ 	fi, err := os.Lstat("/etc/alpine-release")
+@@ -1532,7 +1537,7 @@ func TestListTemplateContextFunction(t *testing.T) {
+ 		want string
+ 	}{
+ 		{"GOARCH", runtime.GOARCH},
+-		{"GOOS", runtime.GOOS},
++		{"GOOS", goos},
+ 		{"GOROOT", testGOROOT},
+ 		{"GOPATH", os.Getenv("GOPATH")},
+ 		{"CgoEnabled", ""},
+@@ -2081,7 +2086,7 @@ func testBuildmodePIE(t *testing.T, useCgo, setBuildmodeToPIE bool) {
+ 	tg.run(args...)
+ 
+ 	switch runtime.GOOS {
+-	case "linux", "android", "freebsd", "openharmony":
++	case "linux", "android", "freebsd":
+ 		f, err := elf.Open(obj)
+ 		if err != nil {
+ 			t.Fatal(err)
+diff --git a/src/cmd/go/internal/bug/bug.go b/src/cmd/go/internal/bug/bug.go
+index 2a0c6335f158b60f313c85026bde794232bccbd6..e067cf28eb695eed1678c98d9844f58ba567c23e 100644
+--- a/src/cmd/go/internal/bug/bug.go
++++ b/src/cmd/go/internal/bug/bug.go
+@@ -120,12 +120,12 @@ func printOSDetails(w io.Writer) {
+ 	case "darwin", "ios":
+ 		printCmdOut(w, "uname -v: ", "uname", "-v")
+ 		printCmdOut(w, "", "sw_vers")
+-	case "openharmony":
+-		printCmdOut(w, "uname -sr: ", "uname", "-sr")
+ 	case "linux":
+ 		printCmdOut(w, "uname -sr: ", "uname", "-sr")
+-		printCmdOut(w, "", "lsb_release", "-a")
+-		printGlibcVersion(w)
++		if !runtime.IsOpenharmony {
++			printCmdOut(w, "", "lsb_release", "-a")
++			printGlibcVersion(w)
++		}
+ 	case "openbsd", "netbsd", "freebsd", "dragonfly":
+ 		printCmdOut(w, "uname -v: ", "uname", "-v")
+ 	case "illumos", "solaris":
+diff --git a/src/cmd/go/internal/cfg/cfg.go b/src/cmd/go/internal/cfg/cfg.go
+index 3b9f27e91d517e765a0175290469f999f86e4ab4..3008519be65f0d51b740fd24f10c45bf2c372a53 100644
+--- a/src/cmd/go/internal/cfg/cfg.go
++++ b/src/cmd/go/internal/cfg/cfg.go
+@@ -141,7 +141,11 @@ func defaultContext() build.Context {
+ 	// We need to run steps 2 and 3 to determine what the default value
+ 	// of CgoEnabled would be for computing CGOChanged.
+ 	defaultCgoEnabled := ctxt.CgoEnabled
+-	if ctxt.GOOS != runtime.GOOS || ctxt.GOARCH != runtime.GOARCH {
++	gohostos := runtime.GOOS
++	if runtime.IsOpenharmony {
++		gohostos = "openharmony"
++	}
++	if ctxt.GOOS != gohostos || ctxt.GOARCH != runtime.GOARCH {
+ 		defaultCgoEnabled = false
+ 	} else {
+ 		// Use built-in default cgo setting for GOOS/GOARCH.
+@@ -233,7 +237,9 @@ func SetGOROOT(goroot string, isTestGo bool) {
+ 			installedGOARCH = testArch
+ 		}
+ 	}
+-
++	if runtime.IsOpenharmony {
++		installedGOOS = "openharmony"
++	}
+ 	if runtime.Compiler != "gccgo" {
+ 		if goroot == "" {
+ 			build.ToolDir = ""
+diff --git a/src/cmd/go/internal/envcmd/env.go b/src/cmd/go/internal/envcmd/env.go
+index 7c370d427f9c2f81edc0ae444c1ab62542360905..807dd5dae3edcbe70838a71cce8526658e11454d 100644
+--- a/src/cmd/go/internal/envcmd/env.go
++++ b/src/cmd/go/internal/envcmd/env.go
+@@ -78,6 +78,10 @@ var (
+ 
+ func MkEnv() []cfg.EnvVar {
+ 	envFile, envFileChanged, _ := cfg.EnvFile()
++	goos := runtime.GOOS
++	if runtime.IsOpenharmony {
++		goos = "openharmony"
++	}
+ 	env := []cfg.EnvVar{
+ 		// NOTE: Keep this list (and in general, all lists in source code) sorted by name.
+ 		{Name: "GO111MODULE", Value: cfg.Getenv("GO111MODULE")},
+@@ -100,7 +104,7 @@ func MkEnv() []cfg.EnvVar {
+ 		{Name: "GOFIPS140", Value: cfg.GOFIPS140, Changed: cfg.GOFIPS140Changed},
+ 		{Name: "GOFLAGS", Value: cfg.Getenv("GOFLAGS")},
+ 		{Name: "GOHOSTARCH", Value: runtime.GOARCH},
+-		{Name: "GOHOSTOS", Value: runtime.GOOS},
++		{Name: "GOHOSTOS", Value: goos},
+ 		{Name: "GOINSECURE", Value: cfg.GOINSECURE},
+ 		{Name: "GOMODCACHE", Value: cfg.GOMODCACHE, Changed: cfg.GOMODCACHEChanged},
+ 		{Name: "GONOPROXY", Value: cfg.GONOPROXY, Changed: cfg.GONOPROXYChanged},
+diff --git a/src/cmd/go/internal/generate/generate_test.go b/src/cmd/go/internal/generate/generate_test.go
+index 90e6a1f552873048e6275f04226db41bd4a5e978..f360298b7b16d704efd9bfa63d23e2fec78bf6a9 100644
+--- a/src/cmd/go/internal/generate/generate_test.go
++++ b/src/cmd/go/internal/generate/generate_test.go
+@@ -27,13 +27,20 @@ type splitTestWithLine struct {
+ 
+ const anyLineNo = 0
+ 
++func getGoos() string {
++	if runtime.IsOpenharmony {
++		return "openharmony"
++	}
++	return runtime.GOOS
++}
++
+ var splitTests = []splitTest{
+ 	{"", nil},
+ 	{"x", []string{"x"}},
+ 	{" a b\tc ", []string{"a", "b", "c"}},
+ 	{` " a " `, []string{" a "}},
+ 	{"$GOARCH", []string{runtime.GOARCH}},
+-	{"$GOOS", []string{runtime.GOOS}},
++	{"$GOOS", []string{getGoos()}},
+ 	{"$GOFILE", []string{"proc.go"}},
+ 	{"$GOPACKAGE", []string{"sys"}},
+ 	{"a $XXNOTDEFINEDXX b", []string{"a", "", "b"}},
+diff --git a/src/cmd/go/internal/load/pkg.go b/src/cmd/go/internal/load/pkg.go
+index 0c1d152f28909c1333230719fcd9949cfda5784f..339df63dbcc50857dcad49de458d00e25c9b7d48 100644
+--- a/src/cmd/go/internal/load/pkg.go
++++ b/src/cmd/go/internal/load/pkg.go
+@@ -1836,7 +1836,11 @@ func (p *Package) load(ctx context.Context, opts PackageOpts, path string, stk *
+ 		}
+ 		elem := p.DefaultExecName() + cfg.ExeSuffix
+ 		full := filepath.Join(cfg.BuildContext.GOOS+"_"+cfg.BuildContext.GOARCH, elem)
+-		if cfg.BuildContext.GOOS != runtime.GOOS || cfg.BuildContext.GOARCH != runtime.GOARCH {
++		gohostos := runtime.GOOS
++		if runtime.IsOpenharmony {
++			gohostos = "openharmony"
++		}
++		if cfg.BuildContext.GOOS != gohostos || cfg.BuildContext.GOARCH != runtime.GOARCH {
+ 			// Install cross-compiled binaries to subdirectories of bin.
+ 			elem = full
+ 		}
+diff --git a/src/cmd/go/script_test.go b/src/cmd/go/script_test.go
+index 390a36723787f404befd94be275cd2e2e3db526f..a0f17cabb13da907d55362827f0183f22469802b 100644
+--- a/src/cmd/go/script_test.go
++++ b/src/cmd/go/script_test.go
+@@ -231,7 +231,7 @@ func scriptEnv(srv *vcstest.Server, srvCertFile string) ([]string, error) {
+ 		"GODEBUG=" + os.Getenv("GODEBUG"),
+ 		"GOEXE=" + cfg.ExeSuffix,
+ 		"GOEXPERIMENT=" + os.Getenv("GOEXPERIMENT"),
+-		"GOOS=" + runtime.GOOS,
++		"GOOS=" + goos,
+ 		"TESTGO_GOHOSTOS=" + goHostOS,
+ 		"GOPROXY=" + proxyURL,
+ 		"GOPRIVATE=",
+@@ -271,7 +271,7 @@ func scriptEnv(srv *vcstest.Server, srvCertFile string) ([]string, error) {
+ 		// short mode.
+ 		env = append(env, "TESTGOVCSREMOTE=panic")
+ 	}
+-	if os.Getenv("CGO_ENABLED") != "" || runtime.GOOS != goHostOS || runtime.GOARCH != goHostArch {
++	if os.Getenv("CGO_ENABLED") != "" || goos != goHostOS || runtime.GOARCH != goHostArch {
+ 		// If the actual CGO_ENABLED might not match the cmd/go default, set it
+ 		// explicitly in the environment. Otherwise, leave it unset so that we also
+ 		// cover the default behaviors.
+diff --git a/src/cmd/internal/bio/buf_mmap.go b/src/cmd/internal/bio/buf_mmap.go
+index de3e52f7fee23cc32883cd7e2dc974246f1f1455..9ce2b4d32818fe1be0ee4ca87ee8f644ca01feed 100644
+--- a/src/cmd/internal/bio/buf_mmap.go
++++ b/src/cmd/internal/bio/buf_mmap.go
+@@ -27,7 +27,7 @@ var mmapLimit int32 = 1<<31 - 1
+ 
+ func init() {
+ 	// Linux is the only practically concerning OS.
+-	if runtime.GOOS == "linux" || runtime.GOOS == "openharmony" {
++	if runtime.GOOS == "linux" {
+ 		mmapLimit = 30000
+ 	}
+ }
+diff --git a/src/cmd/internal/bootstrap_test/reboot_test.go b/src/cmd/internal/bootstrap_test/reboot_test.go
+index 846481b3f8a93f33da96f371dab2e72aa16a8fa1..f5dbe5cd6d0ccc3aa9e96471922cf94394798e7e 100644
+--- a/src/cmd/internal/bootstrap_test/reboot_test.go
++++ b/src/cmd/internal/bootstrap_test/reboot_test.go
+@@ -24,7 +24,11 @@ func TestRepeatBootstrap(t *testing.T) {
+ 		t.Skip("skipping test that rebuilds the entire toolchain")
+ 	}
+ 	switch runtime.GOOS {
+-	case "android", "ios", "js", "wasip1", "openharmony":
++	case "linux":
++		if runtime.IsOpenharmony {
++			t.Skipf("skipping because the toolchain does not have to bootstrap on openharmony")
++		}
++	case "android", "ios", "js", "wasip1":
+ 		t.Skipf("skipping because the toolchain does not have to bootstrap on GOOS=%s", runtime.GOOS)
+ 	}
+ 
+diff --git a/src/cmd/internal/script/conds.go b/src/cmd/internal/script/conds.go
+index 30759d2a58d48e15ace2806f1477c1a046c71ace..7d00a8f6c585762ad8286c3cef1d1e6a1b77e091 100644
+--- a/src/cmd/internal/script/conds.go
++++ b/src/cmd/internal/script/conds.go
+@@ -25,6 +25,9 @@ func DefaultConds() map[string]Cond {
+ 			if suffix == runtime.GOOS {
+ 				return true, nil
+ 			}
++			if suffix == "openharmony" && runtime.IsOpenharmony {
++				return true, nil
++			}
+ 			if _, ok := syslist.KnownOS[suffix]; !ok {
+ 				return false, fmt.Errorf("unrecognized GOOS %q", suffix)
+ 			}
+diff --git a/src/cmd/internal/testdir/testdir_test.go b/src/cmd/internal/testdir/testdir_test.go
+index 7469a6491aa4bbb9e3f2dc36ea7df5f87a71c497..00f9098c38f529a66ee7d94f837d7409edb4ff91 100644
+--- a/src/cmd/internal/testdir/testdir_test.go
++++ b/src/cmd/internal/testdir/testdir_test.go
+@@ -419,7 +419,7 @@ func (ctxt *context) match(name string) bool {
+ 		return true
+ 	}
+ 
+-	if name == ctxt.GOOS || name == ctxt.GOARCH || name == "gc" {
++	if name == ctxt.GOOS || (name == "linux" && ctxt.GOOS == "openharmony") || name == ctxt.GOARCH || name == "gc" {
+ 		return true
+ 	}
+ 
+diff --git a/src/cmd/link/elf_test.go b/src/cmd/link/elf_test.go
+index 39945559bdc836d472f01b37a5b03051e91414bc..db6ef1bb51d9ba6cf4141dbdf8ee83a1bfc03aae 100644
+--- a/src/cmd/link/elf_test.go
++++ b/src/cmd/link/elf_test.go
+@@ -257,7 +257,7 @@ func TestMergeNoteSections(t *testing.T) {
+ 	expected := 1
+ 
+ 	switch runtime.GOOS {
+-	case "linux", "dragonfly", "openharmony":
++	case "linux", "dragonfly":
+ 	case "openbsd", "netbsd", "freebsd":
+ 		// These OSes require independent segment
+ 		expected = 2
+diff --git a/src/cmd/link/internal/ld/elf_test.go b/src/cmd/link/internal/ld/elf_test.go
+index da85131e27d39c947d77755c6c0c1c65dba994fc..c42a1173b6e70dec9f50ae7a49dbe9f56899fe04 100644
+--- a/src/cmd/link/internal/ld/elf_test.go
++++ b/src/cmd/link/internal/ld/elf_test.go
+@@ -86,7 +86,7 @@ func TestNoDuplicateNeededEntries(t *testing.T) {
+ 	// across the board given the nature of the test).
+ 	pair := runtime.GOOS + "-" + runtime.GOARCH
+ 	switch pair {
+-	case "linux-amd64", "linux-arm64", "freebsd-amd64", "openbsd-amd64", "openharmony-arm64":
++	case "linux-amd64", "linux-arm64", "freebsd-amd64", "openbsd-amd64":
+ 	default:
+ 		t.Skip("no need for test on " + pair)
+ 	}
+diff --git a/src/cmd/link/internal/ld/lib.go b/src/cmd/link/internal/ld/lib.go
+index 70d299b205b4bce4003ce2183242f19e7f38466f..55ac1d6c6924590ab07948eda5439f2028448086 100644
+--- a/src/cmd/link/internal/ld/lib.go
++++ b/src/cmd/link/internal/ld/lib.go
+@@ -1672,7 +1672,7 @@ func (ctxt *Link) hostlink() {
+ 
+ 		// On ohos, since RTLD_GLOBAL is ignored by dlopen since it's following bionic, so need set to .dynamic
+ 		// https://github.com/bminor/glibc/blob/895ef79e04a953cac1493863bcae29ad85657ee1/elf/elf.h#L960
+-		if runtime.GOOS == "openharmony" {
++		if buildcfg.GOOS == "openharmony" {
+ 			argv = append(argv, "-Wl,-z,global")
+ 		}
+ 
+diff --git a/src/cmd/link/internal/ld/outbuf_test.go b/src/cmd/link/internal/ld/outbuf_test.go
+index 0489ff4737896c6d34115d4fdf24495779b3fea0..a7b105f887a3d08db332e5ae62ea4b3d0e5968c1 100644
+--- a/src/cmd/link/internal/ld/outbuf_test.go
++++ b/src/cmd/link/internal/ld/outbuf_test.go
+@@ -15,7 +15,7 @@ func TestMMap(t *testing.T) {
+ 	switch runtime.GOOS {
+ 	default:
+ 		t.Skip("unsupported OS")
+-	case "aix", "darwin", "ios", "dragonfly", "freebsd", "linux", "netbsd", "openbsd", "windows", "openharmony":
++	case "aix", "darwin", "ios", "dragonfly", "freebsd", "linux", "netbsd", "openbsd", "windows":
+ 	}
+ 	dir := t.TempDir()
+ 	filename := filepath.Join(dir, "foo.out")
+diff --git a/src/cmd/link/link_test.go b/src/cmd/link/link_test.go
+index abeca27294c5f7f9be7a23c85c65bf11e2a7ee82..ba92c3dd1739ca438130b0bcf74e2af3f7470cf6 100644
+--- a/src/cmd/link/link_test.go
++++ b/src/cmd/link/link_test.go
+@@ -676,7 +676,7 @@ DATA	·alignPcFnAddr(SB)/8,$·alignPc(SB)
+ // with a specific value on arm64 and loong64.
+ func TestFuncAlign(t *testing.T) {
+ 	testFuncAlignAsmSrc := testFuncAlignAsmSources[runtime.GOARCH]
+-	if len(testFuncAlignAsmSrc) == 0 || (runtime.GOOS != "linux" && runtime.GOOS != "openharmony") {
++	if len(testFuncAlignAsmSrc) == 0 || runtime.GOOS != "linux" {
+ 		t.Skip("skipping on non-linux/{arm64,loong64} platform")
+ 	}
+ 	testenv.MustHaveGoBuild(t)
+@@ -1090,7 +1090,7 @@ func main() {
+ func TestIssue42396(t *testing.T) {
+ 	testenv.MustHaveGoBuild(t)
+ 
+-	if !platform.RaceDetectorSupported(runtime.GOOS, runtime.GOARCH) {
++	if !platform.RaceDetectorSupported(runtime.GOOS, runtime.GOARCH) || runtime.IsOpenharmony {
+ 		t.Skip("no race detector support")
+ 	}
+ 
+diff --git a/src/debug/gosym/pclntab_test.go b/src/debug/gosym/pclntab_test.go
+index 800ab2f34d206aaa2fc738574fc03e815dd12152..e380bb5ad7321f7340f697548d1e2918efaf2432 100644
+--- a/src/debug/gosym/pclntab_test.go
++++ b/src/debug/gosym/pclntab_test.go
+@@ -61,7 +61,7 @@ func endtest() {
+ // These tests open and examine the test binary, and use elf.Open to do so.
+ func skipIfNotELF(t *testing.T) {
+ 	switch runtime.GOOS {
+-	case "dragonfly", "freebsd", "linux", "netbsd", "openbsd", "solaris", "illumos", "openharmony":
++	case "dragonfly", "freebsd", "linux", "netbsd", "openbsd", "solaris", "illumos":
+ 		// OK.
+ 	default:
+ 		t.Skipf("skipping on non-ELF system %s", runtime.GOOS)
+diff --git a/src/go/build/build.go b/src/go/build/build.go
+index ccbfe46087b7ca9fbb01cf7245ff850557cb01c2..3adb764412c072e2f3dec4504c7ec88a6291bb45 100644
+--- a/src/go/build/build.go
++++ b/src/go/build/build.go
+@@ -368,7 +368,7 @@ func defaultContext() Context {
+ 		c.CgoEnabled = false
+ 	default:
+ 		// cgo must be explicitly enabled for cross compilation builds
+-		if runtime.GOARCH == c.GOARCH && runtime.GOOS == c.GOOS {
++		if runtime.GOARCH == c.GOARCH && (runtime.GOOS == c.GOOS || (runtime.IsOpenharmony && c.GOOS == "openharmony")) {
+ 			c.CgoEnabled = platform.CgoSupported(c.GOOS, c.GOARCH)
+ 			break
+ 		}
+diff --git a/src/go/build/gc.go b/src/go/build/gc.go
+index 434991f66ef80163b2a467a59939ab2f9dbed88a..348d878213a05fb8488f96a72ec844b1bcb42f19 100644
+--- a/src/go/build/gc.go
++++ b/src/go/build/gc.go
+@@ -13,5 +13,8 @@ import (
+ 
+ // getToolDir returns the default value of ToolDir.
+ func getToolDir() string {
++	if runtime.IsOpenharmony {
++		return filepath.Join(runtime.GOROOT(), "pkg/tool/openharmony_"+runtime.GOARCH)
++	}
+ 	return filepath.Join(runtime.GOROOT(), "pkg/tool/"+runtime.GOOS+"_"+runtime.GOARCH)
+ }
+diff --git a/src/internal/coverage/cfile/emitdata_test.go b/src/internal/coverage/cfile/emitdata_test.go
+index c522048173e4c7a54d2691fc0f1ac0e00678dc57..52f5254a4ac2e5a2e624dfeac7883b7cb835edf0 100644
+--- a/src/internal/coverage/cfile/emitdata_test.go
++++ b/src/internal/coverage/cfile/emitdata_test.go
+@@ -473,7 +473,7 @@ func TestIssue56006EmitDataRaceCoverRunningGoroutine(t *testing.T) {
+ 	// go build, go run, and "-race" support.
+ 	testenv.MustHaveGoRun(t)
+ 	if !platform.RaceDetectorSupported(runtime.GOOS, runtime.GOARCH) ||
+-		!testenv.HasCGO() {
++		!testenv.HasCGO() || runtime.IsOpenharmony {
+ 		t.Skip("skipped due to lack of race detector support / CGO")
+ 	}
+ 
+diff --git a/src/internal/goos/gengoos.go b/src/internal/goos/gengoos.go
+index 91650a8f60ca6ec5d30f4d205b0cd890c56eadce..206de6b7a14268893995dead6bf6ba683a7aa627 100644
+--- a/src/internal/goos/gengoos.go
++++ b/src/internal/goos/gengoos.go
+@@ -55,7 +55,11 @@ func main() {
+ 		fmt.Fprintf(&buf, "// Code generated by gengoos.go using 'go generate'. DO NOT EDIT.\n\n")
+ 		fmt.Fprintf(&buf, "//go:build %s\n\n", strings.Join(tags, " && "))
+ 		fmt.Fprintf(&buf, "package goos\n\n")
+-		fmt.Fprintf(&buf, "const GOOS = `%s`\n\n", target)
++		if target == "openharmony" {
++			fmt.Fprintf(&buf, "const GOOS = `linux`\n\n")
++		} else {
++			fmt.Fprintf(&buf, "const GOOS = `%s`\n\n", target)
++		}
+ 		for _, goos := range gooses {
+ 			value := 0
+ 			if goos == target {
+diff --git a/src/internal/goos/zgoos_openharmony.go b/src/internal/goos/zgoos_openharmony.go
+index fe18c76b397a24bf4b5dcce7303ebe97b706e94a..fbbc5908c260ab86f43af133dda86b16eabced0e 100644
+--- a/src/internal/goos/zgoos_openharmony.go
++++ b/src/internal/goos/zgoos_openharmony.go
+@@ -4,7 +4,7 @@
+ 
+ package goos
+ 
+-const GOOS = `openharmony`
++const GOOS = `linux`
+ 
+ const IsAix = 0
+ const IsAndroid = 0
+diff --git a/src/internal/testenv/testenv.go b/src/internal/testenv/testenv.go
+index ac65ce53fbaeca778f4cdeb3773cf92965e27d6a..98cc17013286dea433453efd099a2c1178e737ec 100644
+--- a/src/internal/testenv/testenv.go
++++ b/src/internal/testenv/testenv.go
+@@ -28,6 +28,13 @@ import (
+ 	"testing"
+ )
+ 
++func getGoos() string {
++	if runtime.IsOpenharmony {
++		return "openharmony"
++	}
++	return runtime.GOOS
++}
++
+ // Save the original environment during init for use in checks. A test
+ // binary may modify its environment before calling HasExec to change its
+ // behavior (such as mimicking a command-line tool), and that modified
+@@ -80,7 +87,7 @@ var tryGoBuild = sync.OnceValue(func() error {
+ 		return err
+ 	}
+ 
+-	if platform.MustLinkExternal(runtime.GOOS, runtime.GOARCH, false) {
++	if platform.MustLinkExternal(getGoos(), runtime.GOARCH, false) {
+ 		// We can assume that we always have a complete Go toolchain available.
+ 		// However, this platform requires a C linker to build even pure Go
+ 		// programs, including tests. Do we have one in the test environment?
+@@ -332,7 +339,7 @@ func MustHaveCGO(t testing.TB) {
+ // CanInternalLink reports whether the current system can link programs with
+ // internal linking.
+ func CanInternalLink(withCgo bool) bool {
+-	return !platform.MustLinkExternal(runtime.GOOS, runtime.GOARCH, withCgo)
++	return !platform.MustLinkExternal(getGoos(), runtime.GOARCH, withCgo)
+ }
+ 
+ // MustInternalLink checks that the current system can link programs with internal
+@@ -342,9 +349,9 @@ func MustInternalLink(t testing.TB, withCgo bool) {
+ 	if !CanInternalLink(withCgo) {
+ 		t.Helper()
+ 		if withCgo && CanInternalLink(false) {
+-			t.Skipf("skipping test: internal linking on %s/%s is not supported with cgo", runtime.GOOS, runtime.GOARCH)
++			t.Skipf("skipping test: internal linking on %s/%s is not supported with cgo", getGoos(), runtime.GOARCH)
+ 		}
+-		t.Skipf("skipping test: internal linking on %s/%s is not supported", runtime.GOOS, runtime.GOARCH)
++		t.Skipf("skipping test: internal linking on %s/%s is not supported", getGoos(), runtime.GOARCH)
+ 	}
+ }
+ 
+diff --git a/src/internal/trace/trace_test.go b/src/internal/trace/trace_test.go
+index 8352706060fbca110d8df3d41706037650c15d93..facac47eef06049f2d87f3b9d07088f427c17699 100644
+--- a/src/internal/trace/trace_test.go
++++ b/src/internal/trace/trace_test.go
+@@ -518,7 +518,7 @@ func TestTraceManyStartStop(t *testing.T) {
+ 
+ func TestTraceWaitOnPipe(t *testing.T) {
+ 	switch runtime.GOOS {
+-	case "dragonfly", "freebsd", "linux", "netbsd", "openbsd", "solaris", "openharmony":
++	case "dragonfly", "freebsd", "linux", "netbsd", "openbsd", "solaris":
+ 		testTraceProg(t, "wait-on-pipe.go", nil)
+ 		return
+ 	}
+diff --git a/src/net/http/cgi/host.go b/src/net/http/cgi/host.go
+index 3335eff9c27543de5b71d04349f5f70bd8fabd2c..c03fabb80772f1038fd1fa8e71d40197db0f7ca9 100644
+--- a/src/net/http/cgi/host.go
++++ b/src/net/http/cgi/host.go
+@@ -39,7 +39,7 @@ var osDefaultInheritEnv = func() []string {
+ 	switch runtime.GOOS {
+ 	case "darwin", "ios":
+ 		return []string{"DYLD_LIBRARY_PATH"}
+-	case "android", "linux", "freebsd", "netbsd", "openbsd", "openharmony":
++	case "android", "linux", "freebsd", "netbsd", "openbsd":
+ 		return []string{"LD_LIBRARY_PATH"}
+ 	case "hpux":
+ 		return []string{"LD_LIBRARY_PATH", "SHLIB_PATH"}
+diff --git a/src/net/http/fs_test.go b/src/net/http/fs_test.go
+index 9646fa186fcb809e319679980e8bc2842991b62f..28d6358f3d5615bfed62d18cb0123e36a9513b27 100644
+--- a/src/net/http/fs_test.go
++++ b/src/net/http/fs_test.go
+@@ -1281,7 +1281,7 @@ func testFileServerErrorMessages(t *testing.T, mode testMode, keepHeaders bool)
+ func TestLinuxSendfile(t *testing.T) {
+ 	setParallel(t)
+ 	defer afterTest(t)
+-	if runtime.GOOS != "linux" && runtime.GOOS != "openharmony" {
++	if runtime.GOOS != "linux" {
+ 		t.Skipf("skipping; not supported on %v", runtime.GOOS)
+ 	}
+ 	if _, err := exec.LookPath("strace"); err != nil {
+diff --git a/src/net/parse_test.go b/src/net/parse_test.go
+index e58d9541544425d656fe27afe7109e850a2eec45..1b69976e843178138be90ad257bebe8a9fbd55c7 100644
+--- a/src/net/parse_test.go
++++ b/src/net/parse_test.go
+@@ -12,12 +12,15 @@ import (
+ )
+ 
+ func TestReadLine(t *testing.T) {
+-	// /etc/services file does not exist on android, plan9, windows, or wasip1
++	// /etc/services file does not exist on android, plan9, windows, openharmony, or wasip1
+ 	// where it would be required to be mounted from the host file system.
+ 	switch runtime.GOOS {
+ 	case "android", "plan9", "windows", "wasip1":
+ 		t.Skipf("not supported on %s", runtime.GOOS)
+ 	}
++	if runtime.IsOpenharmony {
++		t.Skipf("not supported on openharmony")
++	}
+ 	filename := "/etc/services" // a nice big file
+ 
+ 	fd, err := os.Open(filename)
+diff --git a/src/net/platform_test.go b/src/net/platform_test.go
+index 3962e92a1f7535ffa835cd82f89cd694dffc17ba..709d4a3eb7b7a789577361cb3047343ecd53046f 100644
+--- a/src/net/platform_test.go
++++ b/src/net/platform_test.go
+@@ -78,7 +78,7 @@ func testableAddress(network, address string) bool {
+ 	switch net, _, _ := strings.Cut(network, ":"); net {
+ 	case "unix", "unixgram", "unixpacket":
+ 		// Abstract unix domain sockets, a Linux-ism.
+-		if address[0] == '@' && (runtime.GOOS != "linux" && runtime.GOOS != "openharmony") {
++		if address[0] == '@' && runtime.GOOS != "linux" {
+ 			return false
+ 		}
+ 	}
+diff --git a/src/net/unixsock_test.go b/src/net/unixsock_test.go
+index 6403cdb0775f38749dbdc744b893e8338ed7c489..6906ecc0466a9d784eb431cbe76c0189e330063a 100644
+--- a/src/net/unixsock_test.go
++++ b/src/net/unixsock_test.go
+@@ -282,7 +282,7 @@ func TestUnixConnLocalAndRemoteNames(t *testing.T) {
+ 		}
+ 
+ 		switch runtime.GOOS {
+-		case "android", "linux", "openharmony":
++		case "android", "linux":
+ 			if laddr == "" {
+ 				laddr = "@" // autobind feature
+ 			}
+@@ -339,7 +339,7 @@ func TestUnixgramConnLocalAndRemoteNames(t *testing.T) {
+ 		}()
+ 
+ 		switch runtime.GOOS {
+-		case "android", "linux", "openharmony":
++		case "android", "linux":
+ 			if laddr == "" {
+ 				laddr = "@" // autobind feature
+ 			}
+diff --git a/src/net/writev_test.go b/src/net/writev_test.go
+index 693d644c9cb01a4488aa7909fb1553d78ce3b4b7..e4e88c4fac0354296d1607b6b45915478df5d4ea 100644
+--- a/src/net/writev_test.go
++++ b/src/net/writev_test.go
+@@ -151,7 +151,7 @@ func testBuffer_writeTo(t *testing.T, chunks int, useCopy bool) {
+ 
+ 		var wantSum int
+ 		switch runtime.GOOS {
+-		case "aix", "android", "darwin", "ios", "dragonfly", "freebsd", "illumos", "linux", "netbsd", "openbsd", "solaris", "openharmony":
++		case "aix", "android", "darwin", "ios", "dragonfly", "freebsd", "illumos", "linux", "netbsd", "openbsd", "solaris":
+ 			var wantMinCalls int
+ 			wantSum = want.Len()
+ 			v := chunks
+diff --git a/src/os/executable_procfs.go b/src/os/executable_procfs.go
+index 2a5d0b9a1bc522a93158a6a8eb47f2c2d2971a31..a52631c0bb2fa110234c4c090b2bf6f253b9d129 100644
+--- a/src/os/executable_procfs.go
++++ b/src/os/executable_procfs.go
+@@ -17,7 +17,7 @@ func executable() (string, error) {
+ 	switch runtime.GOOS {
+ 	default:
+ 		return "", errors.New("Executable not implemented for " + runtime.GOOS)
+-	case "linux", "android", "openharmony":
++	case "linux", "android":
+ 		procfn = "/proc/self/exe"
+ 	}
+ 	path, err := Readlink(procfn)
+diff --git a/src/os/file_unix.go b/src/os/file_unix.go
+index b5c0baf3ab7f18691cb2c577a29d701cd447836e..21b5c5795db637e1882f8f5c4544f13a1207e26a 100644
+--- a/src/os/file_unix.go
++++ b/src/os/file_unix.go
+@@ -408,7 +408,7 @@ func Remove(name string) error {
+ func tempDir() string {
+ 	dir := Getenv("TMPDIR")
+ 	if dir == "" {
+-		if runtime.GOOS == "android" {
++		if runtime.GOOS == "android" || runtime.IsOpenharmony {
+ 			dir = "/data/local/tmp"
+ 		} else {
+ 			dir = "/tmp"
+diff --git a/src/os/os_test.go b/src/os/os_test.go
+index 938f68bb69d5b9938974850f32ba4d726df9067e..87ac51012a98986efffea0f85d8df80566c06cad 100644
+--- a/src/os/os_test.go
++++ b/src/os/os_test.go
+@@ -157,6 +157,19 @@ func equal(name1, name2 string) (r bool) {
+ 	return
+ }
+ 
++// localTmp returns a local temporary directory not on NFS.
++func localTmp() string {
++	switch runtime.GOOS {
++	case "android", "ios", "windows":
++		return TempDir()
++	case "linux":
++		if runtime.IsOpenharmony {
++			return TempDir()
++		}
++	}
++	return "/tmp"
++}
++
+ func newFile(t *testing.T) (f *File) {
+ 	t.Helper()
+ 	f, err := CreateTemp("", "_Go_"+t.Name())
+@@ -625,7 +638,11 @@ func TestReaddirnamesOneAtATime(t *testing.T) {
+ 	// big directory that doesn't change often.
+ 	dir := "/usr/bin"
+ 	switch runtime.GOOS {
+-	case "android", "openharmony":
++	case "linux":
++		if runtime.IsOpenharmony {
++			dir = "/system/bin"
++		}
++	case "android":
+ 		dir = "/system/bin"
+ 	case "ios", "wasip1":
+ 		wd, err := Getwd()
+@@ -1590,7 +1607,11 @@ func TestChdirAndGetwd(t *testing.T) {
+ 	dirs := []string{"/", "/usr/bin", "/tmp"}
+ 	// /usr/bin does not usually exist on Plan 9 or Android.
+ 	switch runtime.GOOS {
+-	case "android", "openharmony":
++	case "linux":
++		if runtime.IsOpenharmony {
++			dirs = []string{"/system/bin"}
++		}
++	case "android":
+ 		dirs = []string{"/system/bin"}
+ 	case "plan9":
+ 		dirs = []string{"/", "/usr"}
+diff --git a/src/os/removeall_test.go b/src/os/removeall_test.go
+index cde36399453961e96545a698d74ec8e45ac272bb..474db2cac83b6ef514f36b50540e51f77a42371f 100644
+--- a/src/os/removeall_test.go
++++ b/src/os/removeall_test.go
+@@ -153,8 +153,7 @@ func TestRemoveAllLarge(t *testing.T) {
+ 
+ func TestRemoveAllLongPath(t *testing.T) {
+ 	switch runtime.GOOS {
+-	case "aix", "darwin", "ios", "dragonfly", "freebsd", "linux", "netbsd", "openbsd", "illumos", "solaris",
+-		"openharmony":
++	case "aix", "darwin", "ios", "dragonfly", "freebsd", "linux", "netbsd", "openbsd", "illumos", "solaris":
+ 		break
+ 	default:
+ 		t.Skip("skipping for not implemented platforms")
+diff --git a/src/os/timeout_test.go b/src/os/timeout_test.go
+index 21a356af095fed5edee0b975389e6fc53896fbe3..e0d2328ba148986397c0a0334a783e86f5f548f0 100644
+--- a/src/os/timeout_test.go
++++ b/src/os/timeout_test.go
+@@ -22,7 +22,7 @@ import (
+ func TestNonpollableDeadline(t *testing.T) {
+ 	// On BSD systems regular files seem to be pollable,
+ 	// so just run this test on Linux.
+-	if !(runtime.GOOS == "linux" || runtime.GOOS == "openharmony") {
++	if runtime.GOOS != "linux" {
+ 		t.Skipf("skipping on %s", runtime.GOOS)
+ 	}
+ 	t.Parallel()
+diff --git a/src/os/user/user_test.go b/src/os/user/user_test.go
+index daa97e3bf4d3f6383838f85d797ad8767123bb8c..fe3a87275df0144787d233a28bac4406a5bbb60c 100644
+--- a/src/os/user/user_test.go
++++ b/src/os/user/user_test.go
+@@ -37,7 +37,7 @@ func TestCurrent(t *testing.T) {
+ 			t.Skipf("skipping: %v", err)
+ 		}
+ 	}
+-	if runtime.GOOS != "openharmony" && u.HomeDir == "" {
++	if !runtime.IsOpenharmony && u.HomeDir == "" {
+ 		t.Errorf("didn't get a HomeDir")
+ 	}
+ 	if u.Username == "" {
+diff --git a/src/runtime/crash_cgo_test.go b/src/runtime/crash_cgo_test.go
+index 87f09166c116207737380ac024dbad4f308bf1b6..1983c13888e975d310fbc180c47279478d7e42b8 100644
+--- a/src/runtime/crash_cgo_test.go
++++ b/src/runtime/crash_cgo_test.go
+@@ -307,8 +307,7 @@ func TestCgoTracebackContextPreemption(t *testing.T) {
+ 
+ func testCgoPprof(t *testing.T, buildArg, runArg, top, bottom string) {
+ 	t.Parallel()
+-	if !(runtime.GOOS == "linux" || runtime.GOOS == "openharmony") ||
+-		(runtime.GOARCH != "amd64" && runtime.GOARCH != "ppc64le" && runtime.GOARCH != "arm64") {
++	if runtime.GOOS != "linux" || (runtime.GOARCH != "amd64" && runtime.GOARCH != "ppc64le" && runtime.GOARCH != "arm64") {
+ 		t.Skipf("not yet supported on %s/%s", runtime.GOOS, runtime.GOARCH)
+ 	}
+ 	testenv.MustHaveGoRun(t)
+@@ -386,7 +385,7 @@ func TestCgoPprofThreadNoTraceback(t *testing.T) {
+ }
+ 
+ func TestRaceProf(t *testing.T) {
+-	if !platform.RaceDetectorSupported(runtime.GOOS, runtime.GOARCH) {
++	if !platform.RaceDetectorSupported(getGoos(), runtime.GOARCH) {
+ 		t.Skipf("skipping on %s/%s because race detector not supported", runtime.GOOS, runtime.GOARCH)
+ 	}
+ 	if runtime.GOOS == "windows" {
+@@ -418,7 +417,7 @@ func TestRaceProf(t *testing.T) {
+ }
+ 
+ func TestRaceSignal(t *testing.T) {
+-	if !platform.RaceDetectorSupported(runtime.GOOS, runtime.GOARCH) {
++	if !platform.RaceDetectorSupported(getGoos(), runtime.GOARCH) {
+ 		t.Skipf("skipping on %s/%s because race detector not supported", runtime.GOOS, runtime.GOARCH)
+ 	}
+ 	if runtime.GOOS == "windows" {
+@@ -653,7 +652,7 @@ func TestSegv(t *testing.T) {
+ 		test := test
+ 
+ 		// The tgkill variants only run on Linux.
+-		if !(runtime.GOOS == "linux" || runtime.GOOS == "openharmony") && strings.HasPrefix(test, "Tgkill") {
++		if runtime.GOOS != "linux" && strings.HasPrefix(test, "Tgkill") {
+ 			continue
+ 		}
+ 
+@@ -828,7 +827,7 @@ func TestDestructorCallbackRace(t *testing.T) {
+ 		t.Skip("skipping test in -short mode")
+ 	}
+ 
+-	if !platform.RaceDetectorSupported(runtime.GOOS, runtime.GOARCH) {
++	if !platform.RaceDetectorSupported(getGoos(), runtime.GOARCH) {
+ 		t.Skipf("skipping on %s/%s because race detector not supported", runtime.GOOS, runtime.GOARCH)
+ 	}
+ 
+diff --git a/src/runtime/crash_unix_test.go b/src/runtime/crash_unix_test.go
+index 0f511f01df410507cec33d5775dd1920464dbdce..123a462423db4ad59b168bb9ebc01349c4c2687f 100644
+--- a/src/runtime/crash_unix_test.go
++++ b/src/runtime/crash_unix_test.go
+@@ -60,7 +60,7 @@ func TestCrashDumpsAllThreads(t *testing.T) {
+ 	}
+ 
+ 	switch runtime.GOOS {
+-	case "darwin", "dragonfly", "freebsd", "linux", "netbsd", "openbsd", "illumos", "solaris", "openharmony":
++	case "darwin", "dragonfly", "freebsd", "linux", "netbsd", "openbsd", "illumos", "solaris":
+ 	default:
+ 		t.Skipf("skipping; not supported on %v", runtime.GOOS)
+ 	}
+@@ -276,7 +276,7 @@ func TestSignalIgnoreSIGTRAP(t *testing.T) {
+ 
+ func TestSignalDuringExec(t *testing.T) {
+ 	switch runtime.GOOS {
+-	case "darwin", "dragonfly", "freebsd", "linux", "netbsd", "openbsd", "openharmony":
++	case "darwin", "dragonfly", "freebsd", "linux", "netbsd", "openbsd":
+ 	default:
+ 		t.Skipf("skipping test on %s", runtime.GOOS)
+ 	}
+diff --git a/src/runtime/ehooks_test.go b/src/runtime/ehooks_test.go
+index 4beb20b0bec510f18f7b263e0d3a5e99cab6bfff..2777d8608ffd784b22deb183dec47f426e48a6ec 100644
+--- a/src/runtime/ehooks_test.go
++++ b/src/runtime/ehooks_test.go
+@@ -20,7 +20,7 @@ func TestExitHooks(t *testing.T) {
+ 	}
+ 	// Note the HasCGO() test below; this is to prevent the test
+ 	// running if CGO_ENABLED=0 is in effect.
+-	haverace := platform.RaceDetectorSupported(runtime.GOOS, runtime.GOARCH)
++	haverace := platform.RaceDetectorSupported(getGoos(), runtime.GOARCH)
+ 	if haverace && testenv.HasCGO() {
+ 		bmodes = append(bmodes, "-race")
+ 	}
+diff --git a/src/runtime/extern.go b/src/runtime/extern.go
+index fad19b9449a5eb0f46a149113fa558c506e16f11..e1a461e1094187a3d6c4c511ff5c4ce6593966b2 100644
+--- a/src/runtime/extern.go
++++ b/src/runtime/extern.go
+@@ -372,6 +372,8 @@ func Version() string {
+ // To view possible combinations of GOOS and GOARCH, run "go tool dist list".
+ const GOOS string = goos.GOOS
+ 
++const IsOpenharmony bool = goos.IsOpenharmony == 1
++
+ // GOARCH is the running program's architecture target:
+ // one of 386, amd64, arm, s390x, and so on.
+ const GOARCH string = goarch.GOARCH
+diff --git a/src/runtime/heap_addr_bits_test.go b/src/runtime/heap_addr_bits_test.go
+index 4cf70b5ea1bc47c342fc9ad0f608a216a507398b..93d765f8aa1e7a7f9ad278eaa53c188c8d8eba56 100644
+--- a/src/runtime/heap_addr_bits_test.go
++++ b/src/runtime/heap_addr_bits_test.go
+@@ -10,7 +10,7 @@ import (
+ )
+ 
+ func TestHeapAddrBitsValue(t *testing.T) {
+-	if GOARCH == "arm64" && GOOS == "openharmony" {
++	if GOARCH == "arm64" && IsOpenharmony {
+ 		if HeapAddrBits != 39 {
+ 			t.Fatalf("heapAddrBits = %d, want 39", HeapAddrBits)
+ 		}
+diff --git a/src/runtime/metrics_test.go b/src/runtime/metrics_test.go
+index aa72ed0de63a05f398ef36c29cee82afae624e69..9191d86d0437700e547e08a566edc8f5f144d472 100644
+--- a/src/runtime/metrics_test.go
++++ b/src/runtime/metrics_test.go
+@@ -348,7 +348,7 @@ func TestReadMetricsConsistency(t *testing.T) {
+ 		}
+ 	}
+ 	// Only check this on Linux where we can be reasonably sure we have a high-resolution timer.
+-	if runtime.GOOS == "linux" || runtime.GOOS == "openharmony" {
++	if runtime.GOOS == "linux" {
+ 		if cpu.gcDedicated <= 0 && cpu.gcAssist <= 0 && cpu.gcIdle <= 0 {
+ 			t.Errorf("found no time spent on GC work: %#v", cpu)
+ 		}
+diff --git a/src/runtime/pprof/pprof_rusage.go b/src/runtime/pprof/pprof_rusage.go
+index d16e421db81b25700ff44ae6d402a5706fafebe0..aa429fb06afc17866f84e42e695e59ecd73bc7d7 100644
+--- a/src/runtime/pprof/pprof_rusage.go
++++ b/src/runtime/pprof/pprof_rusage.go
+@@ -17,7 +17,7 @@ import (
+ func addMaxRSS(w io.Writer) {
+ 	var rssToBytes uintptr
+ 	switch runtime.GOOS {
+-	case "aix", "android", "dragonfly", "freebsd", "linux", "netbsd", "openbsd", "openharmony":
++	case "aix", "android", "dragonfly", "freebsd", "linux", "netbsd", "openbsd":
+ 		rssToBytes = 1024
+ 	case "darwin", "ios":
+ 		rssToBytes = 1
+diff --git a/src/runtime/pprof/pprof_test.go b/src/runtime/pprof/pprof_test.go
+index 2184cefcae853d1b6678b37a6a146e63b85f7c3c..c226ef66a217c1ab6ecdfff2a726e2b3323e61d3 100644
+--- a/src/runtime/pprof/pprof_test.go
++++ b/src/runtime/pprof/pprof_test.go
+@@ -113,7 +113,7 @@ func TestCPUProfileMultithreaded(t *testing.T) {
+ }
+ 
+ func TestCPUProfileMultithreadMagnitude(t *testing.T) {
+-	if !(runtime.GOOS == "linux" || runtime.GOOS == "openharmony") {
++	if runtime.GOOS != "linux" {
+ 		t.Skip("issue 35057 is only confirmed on Linux")
+ 	}
+ 
+diff --git a/src/runtime/pprof/proto_test.go b/src/runtime/pprof/proto_test.go
+index 2ddf9ca8327f106b80756be9991fbfcd4afce06a..a4ae95d4c4d95c1fcabfe4f6266fb1f32496b984 100644
+--- a/src/runtime/pprof/proto_test.go
++++ b/src/runtime/pprof/proto_test.go
+@@ -83,7 +83,7 @@ func f2() { f2() }
+ // to use in test profiles.
+ func testPCs(t *testing.T) (addr1, addr2 uint64, map1, map2 *profile.Mapping) {
+ 	switch runtime.GOOS {
+-	case "linux", "android", "netbsd", "openharmony":
++	case "linux", "android", "netbsd":
+ 		// Figure out two addresses from /proc/self/maps.
+ 		mmap, err := os.ReadFile("/proc/self/maps")
+ 		if err != nil {
+diff --git a/src/runtime/proc.go b/src/runtime/proc.go
+index d50382f875afd67bd5dd91bc094ab110812f6029..5016c71f2f3f39afb291ff81e2703c5058522ba8 100644
+--- a/src/runtime/proc.go
++++ b/src/runtime/proc.go
+@@ -732,7 +732,7 @@ const (
+ // value of the GODEBUG environment variable.
+ func cpuinit(env string) {
+ 	switch GOOS {
+-	case "aix", "darwin", "ios", "dragonfly", "freebsd", "netbsd", "openbsd", "illumos", "solaris", "linux", "openharmony":
++	case "aix", "darwin", "ios", "dragonfly", "freebsd", "netbsd", "openbsd", "illumos", "solaris", "linux":
+ 		cpu.DebugOptions = true
+ 	}
+ 	cpu.Initialize(env)
+@@ -765,7 +765,7 @@ func getGodebugEarly() string {
+ 	const prefix = "GODEBUG="
+ 	var env string
+ 	switch GOOS {
+-	case "aix", "darwin", "ios", "dragonfly", "freebsd", "netbsd", "openbsd", "illumos", "solaris", "linux", "openharmony":
++	case "aix", "darwin", "ios", "dragonfly", "freebsd", "netbsd", "openbsd", "illumos", "solaris", "linux":
+ 		// Similar to goenv_unix but extracts the environment value for
+ 		// GODEBUG directly.
+ 		// TODO(moehrmann): remove when general goenvs() can be called before cpuinit()
+diff --git a/src/runtime/runtime1.go b/src/runtime/runtime1.go
+index 35d4190d084507e0e1d36b8c7418438e6c911725..b47c589075ff60e7acbe9991e0a76dec49006f1c 100644
+--- a/src/runtime/runtime1.go
++++ b/src/runtime/runtime1.go
+@@ -400,7 +400,7 @@ func parsedebugvars() {
+ 	debug.cgocheck = 1
+ 	debug.invalidptr = 1
+ 	debug.adaptivestackstart = 1 // set this to 0 to turn larger initial goroutine stacks off
+-	if GOOS == "linux" || GOOS == "openharmony" {
++	if GOOS == "linux" {
+ 		// On Linux, MADV_FREE is faster than MADV_DONTNEED,
+ 		// but doesn't affect many of the statistics that
+ 		// MADV_DONTNEED does until the memory is actually
+diff --git a/src/runtime/runtime_test.go b/src/runtime/runtime_test.go
+index f23581acbe5f27cb40eb0455f15cda6656916f67..c9a2af33e3cae962e2789eae591af40503f1ed86 100644
+--- a/src/runtime/runtime_test.go
++++ b/src/runtime/runtime_test.go
+@@ -21,6 +21,13 @@ import (
+ 	"unsafe"
+ )
+ 
++func getGoos() string {
++	if IsOpenharmony {
++		return "openharmony"
++	}
++	return GOOS
++}
++
+ // flagQuick is set by the -quick option to skip some relatively slow tests.
+ // This is used by the cmd/dist test runtime:cpu124.
+ // The cmd/dist test passes both -test.short and -quick;
+diff --git a/src/runtime/signal_unix.go b/src/runtime/signal_unix.go
+index 7e74e3ebc6dc9a9677c73c694793e7eaa8f6c92f..96628d6baae910984cb1cccc883d95944673efe3 100644
+--- a/src/runtime/signal_unix.go
++++ b/src/runtime/signal_unix.go
+@@ -162,7 +162,7 @@ func sigInstallGoHandler(sig uint32) bool {
+ 		}
+ 	}
+ 
+-	if (GOOS == "linux" || GOOS == "android" || GOOS == "openharmony") && !iscgo && sig == sigPerThreadSyscall {
++	if (GOOS == "linux" || GOOS == "android") && !iscgo && sig == sigPerThreadSyscall {
+ 		// sigPerThreadSyscall is the same signal used by glibc for
+ 		// per-thread syscalls on Linux. We use it for the same purpose
+ 		// in non-cgo binaries.
+@@ -673,7 +673,7 @@ func sighandler(sig uint32, info *siginfo, ctxt unsafe.Pointer, gp *g) {
+ 		return
+ 	}
+ 
+-	if (GOOS == "linux" || GOOS == "android" || GOOS == "openharmony") && sig == sigPerThreadSyscall {
++	if (GOOS == "linux" || GOOS == "android") && sig == sigPerThreadSyscall {
+ 		// sigPerThreadSyscall is the same signal used by glibc for
+ 		// per-thread syscalls on Linux. We use it for the same purpose
+ 		// in non-cgo binaries. Since this signal is not _SigNotify,
+@@ -1254,7 +1254,7 @@ var sigsetAllExiting = func() sigset {
+ 	// Apply GOOS-specific overrides here, rather than in osinit,
+ 	// because osinit may be called before sigsetAllExiting is
+ 	// initialized (#51913).
+-	if (GOOS == "linux" || GOOS == "openharmony") && iscgo {
++	if GOOS == "linux" && iscgo {
+ 		// #42494 glibc and musl reserve some signals for
+ 		// internal use and require they not be blocked by
+ 		// the rest of a normal C runtime. When the go runtime
+diff --git a/src/syscall/exec_linux_test.go b/src/syscall/exec_linux_test.go
+index 1c2024af4550bfe7034fc3d5477eb2266ad16b19..3d36222d7d49374830f2a29d3a2e604f2ddbb887 100644
+--- a/src/syscall/exec_linux_test.go
++++ b/src/syscall/exec_linux_test.go
+@@ -29,6 +29,13 @@ import (
+ 	"unsafe"
+ )
+ 
++func getGoos() string {
++	if runtime.IsOpenharmony {
++		return "openharmony"
++	}
++	return runtime.GOOS
++}
++
+ // whoamiNEWUSER returns a command that runs "whoami" with CLONE_NEWUSER,
+ // mapping uid and gid 0 to the actual uid and gid of the test.
+ func whoamiNEWUSER(t *testing.T, uid, gid int, setgroups bool) *exec.Cmd {
+@@ -286,8 +293,8 @@ func TestUnshareMountNameSpaceChroot(t *testing.T) {
+ 	// Since we are doing a chroot, we need the binary there,
+ 	// and it must be statically linked.
+ 	testenv.MustHaveGoBuild(t)
+-	if platform.MustLinkExternal(runtime.GOOS, runtime.GOARCH, false) {
+-		t.Skipf("skipping: can't build static binary because %s/%s requires external linking", runtime.GOOS, runtime.GOARCH)
++	if platform.MustLinkExternal(getGoos(), runtime.GOARCH, false) {
++		t.Skipf("skipping: can't build static binary because %s/%s requires external linking", getGoos(), runtime.GOARCH)
+ 	}
+ 	x := filepath.Join(d, "syscall.test")
+ 	t.Cleanup(func() {
+@@ -644,6 +651,11 @@ func testAmbientCaps(t *testing.T, userns bool) {
+ 		t.Skip("skipping test on android; see Issue 27327")
+ 	}
+ 
++	// skip on openharmony, due to lack of nobody user
++	if runtime.IsOpenharmony {
++		t.Skip("skipping test on openharmony, due to lack of nobody user")
++	}
++
+ 	u, err := user.Lookup("nobody")
+ 	if err != nil {
+ 		t.Fatal(err)
+diff --git a/src/testing/benchmark.go b/src/testing/benchmark.go
+index 5716af171c5b1f14002095c9ddb9b87e6242c8a8..59a776c87064b5233b985c6a6fdee90454d3dfac 100644
+--- a/src/testing/benchmark.go
++++ b/src/testing/benchmark.go
+@@ -274,7 +274,11 @@ var labelsOnce sync.Once
+ // subbenchmarks. b must not have subbenchmarks.
+ func (b *B) run() {
+ 	labelsOnce.Do(func() {
+-		fmt.Fprintf(b.w, "goos: %s\n", runtime.GOOS)
++		goos := runtime.GOOS
++		if runtime.IsOpenharmony {
++			goos = "openharmony"
++		}
++		fmt.Fprintf(b.w, "goos: %s\n", goos)
+ 		fmt.Fprintf(b.w, "goarch: %s\n", runtime.GOARCH)
+ 		if b.importPath != "" {
+ 			fmt.Fprintf(b.w, "pkg: %s\n", b.importPath)

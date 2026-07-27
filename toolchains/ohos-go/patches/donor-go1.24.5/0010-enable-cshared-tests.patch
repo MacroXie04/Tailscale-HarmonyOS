@@ -1,0 +1,53 @@
+From ee942f5731462347f839b9de130579f97f8ad81d Mon Sep 17 00:00:00 2001
+From: Alexander Musman <alexander.musman@gmail.com>
+Date: Wed, 12 Mar 2025 09:06:05 +0300
+Subject: [PATCH] test: Enable cgo cshared tests on openharmony
+
+For: [#35](https://gitcode.com/openharmony-sig/ohos_golang_go/issues/35)
+
+Signed-off-by: LuJing<lujing63@h-partners.com>
+---
+ src/cmd/cgo/internal/testcshared/cshared_test.go    | 6 +-----
+ src/cmd/cgo/internal/testsanitizers/cshared_test.go | 5 -----
+ 2 files changed, 1 insertion(+), 10 deletions(-)
+
+diff --git a/src/cmd/cgo/internal/testcshared/cshared_test.go b/src/cmd/cgo/internal/testcshared/cshared_test.go
+index f978626ad6cba36a131ebcc0a205eaebe400b262..a16fb6801b89c14cc4591f5c879c34c18cf56276 100644
+--- a/src/cmd/cgo/internal/testcshared/cshared_test.go
++++ b/src/cmd/cgo/internal/testcshared/cshared_test.go
+@@ -25,11 +25,7 @@ import (
+ 	"unicode"
+ )
+ 
+-var globalSkip = func(t *testing.T) {
+-	if runtime.IsOpenharmony {
+-		t.Skip("openharmony system use musllibc, runtime: c-shared builds fail with musllibc - go.dev/issue/13492")
+-	}
+-}
++var globalSkip = func(t *testing.T) {}
+ 
+ // C compiler with args (from $(go env CC) $(go env GOGCCFLAGS)).
+ var cc []string
+diff --git a/src/cmd/cgo/internal/testsanitizers/cshared_test.go b/src/cmd/cgo/internal/testsanitizers/cshared_test.go
+index 1ef9816b11a3a04787f0daa9d5eb46f6222747d5..0cf094ead79e668968e098837f0bb340e55b27e0 100644
+--- a/src/cmd/cgo/internal/testsanitizers/cshared_test.go
++++ b/src/cmd/cgo/internal/testsanitizers/cshared_test.go
+@@ -12,7 +12,6 @@ import (
+ 	"internal/testenv"
+ 	"os"
+ 	"os/exec"
+-	"runtime"
+ 	"strings"
+ 	"testing"
+ )
+@@ -30,10 +29,6 @@ func TestShared(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 
+-	if runtime.IsOpenharmony {
+-		t.Skip("openharmony system use musllibc, runtime: c-shared builds fail with musllibc - go.dev/issue/13492")
+-	}
+-
+ 	GOARCH, err := goEnv("GOARCH")
+ 	if err != nil {
+ 		t.Fatal(err)

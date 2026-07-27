@@ -1,0 +1,1041 @@
+From 5daa0d4df786d293fe12aaa5b278069b269f7ea0 Mon Sep 17 00:00:00 2001
+From: Tailscale HarmonyOS Contributors <noreply@example.invalid>
+Date: Tue, 28 Jul 2026 03:35:38 +0800
+Subject: [PATCH 1/7] go1.26: add openharmony arm64 target metadata
+
+Forward-port the donor target spelling, Linux-compatible build tags, runtime indicator generation, platform/build-mode tables, OHOS identity note, MIME and timezone selection, and cross-build command plumbing to official Go 1.26.5. cgo and c-shared are enabled only for arm64. Target execution remains required to validate runtime behavior.
+---
+ src/cmd/cgo/gcc.go                     |   2 +-
+ src/cmd/dist/build.go                  |  53 +++++++-----
+ src/cmd/go/internal/bug/bug.go         |   6 +-
+ src/cmd/go/internal/cfg/cfg.go         |   4 +-
+ src/cmd/go/internal/envcmd/env.go      |   6 +-
+ src/cmd/go/internal/imports/build.go   |   2 +-
+ src/cmd/go/internal/load/pkg.go        |   6 +-
+ src/cmd/go/internal/modindex/build.go  |   3 +
+ src/cmd/go/internal/work/exec.go       |   4 +-
+ src/cmd/go/internal/work/gccgo.go      |   4 +-
+ src/cmd/internal/buildid/note.go       |   4 +
+ src/cmd/internal/objabi/head.go        |   2 +-
+ src/go/build/build.go                  |   5 +-
+ src/go/build/gc.go                     |   3 +
+ src/internal/cpu/cpu_arm64_other.go    |   2 +-
+ src/internal/goos/gengoos.go           |   8 +-
+ src/internal/goos/zgoos_aix.go         |   1 +
+ src/internal/goos/zgoos_android.go     |   1 +
+ src/internal/goos/zgoos_darwin.go      |   1 +
+ src/internal/goos/zgoos_dragonfly.go   |   1 +
+ src/internal/goos/zgoos_freebsd.go     |   1 +
+ src/internal/goos/zgoos_hurd.go        |   1 +
+ src/internal/goos/zgoos_illumos.go     |   1 +
+ src/internal/goos/zgoos_ios.go         |   1 +
+ src/internal/goos/zgoos_js.go          |   1 +
+ src/internal/goos/zgoos_linux.go       |   3 +-
+ src/internal/goos/zgoos_netbsd.go      |   1 +
+ src/internal/goos/zgoos_openbsd.go     |   1 +
+ src/internal/goos/zgoos_openharmony.go |  27 ++++++
+ src/internal/goos/zgoos_plan9.go       |   1 +
+ src/internal/goos/zgoos_solaris.go     |   1 +
+ src/internal/goos/zgoos_wasip1.go      |   1 +
+ src/internal/goos/zgoos_windows.go     |   1 +
+ src/internal/goos/zgoos_zos.go         |   1 +
+ src/internal/platform/supported.go     |   7 +-
+ src/internal/platform/zosarch.go       | 102 +++++++++++-----------
+ src/internal/syslist/syslist.go        |  62 ++++++-------
+ src/mime/type_openharmony.go           |   9 ++
+ src/time/zoneinfo_openharmony.go       | 115 +++++++++++++++++++++++++
+ src/time/zoneinfo_unix.go              |   2 +-
+ 40 files changed, 335 insertions(+), 122 deletions(-)
+ create mode 100644 src/internal/goos/zgoos_openharmony.go
+ create mode 100644 src/mime/type_openharmony.go
+ create mode 100644 src/time/zoneinfo_openharmony.go
+
+diff --git a/src/cmd/cgo/gcc.go b/src/cmd/cgo/gcc.go
+index 300ccae350b44db48fd862ab9447816b46e78123..2ae91a88709b9c16f567a154d3761a89d1d9759e 100644
+--- a/src/cmd/cgo/gcc.go
++++ b/src/cmd/cgo/gcc.go
+@@ -686,7 +686,7 @@ func (p *Package) recordTypes(f *File, data *debug, conv *typeConv) {
+ 			n.Kind = "func"
+ 			n.FuncType = conv.FuncType(f, pos)
+ 		} else {
+-			n.Type = conv.Type(types[i], pos)
++			n.Type = conv.Type(unqual(types[i]), pos)
+ 			switch n.Kind {
+ 			case "iconst":
+ 				if i < len(ints) {
+diff --git a/src/cmd/dist/build.go b/src/cmd/dist/build.go
+index e4250e12de8975e97c26784aebd5d2af19c094bf..229a22d8b7d4a1025b200e7415d98a2b10a10e65 100644
+--- a/src/cmd/dist/build.go
++++ b/src/cmd/dist/build.go
+@@ -99,6 +99,7 @@ var okgoos = []string{
+ 	"freebsd",
+ 	"nacl", // keep;
+ 	"netbsd",
++	"openharmony",
+ 	"openbsd",
+ 	"plan9",
+ 	"windows",
+@@ -322,8 +323,9 @@ func compilerEnv(envName, def string) map[string]string {
+ // clangos lists the operating systems where we prefer clang to gcc.
+ var clangos = []string{
+ 	"darwin", "ios", // macOS 10.9 and later require clang
+-	"freebsd", // FreeBSD 10 and later do not ship gcc
+-	"openbsd", // OpenBSD ships with GCC 4.2, which is now quite old.
++	"freebsd",     // FreeBSD 10 and later do not ship gcc
++	"openbsd",     // OpenBSD ships with GCC 4.2, which is now quite old.
++	"openharmony", // openharmony default CC is clang.
+ }
+ 
+ // compilerEnvLookup returns the compiler settings for goos/goarch in map m.
+@@ -639,6 +641,8 @@ func mustLinkExternal(goos, goarch string, cgoEnabled bool) bool {
+ 			// set up by the dynamic linker, so internal cgo linking
+ 			// doesn't work. Test case is "go test runtime/cgo".
+ 			return true
++		case "openharmony":
++			return true
+ 		}
+ 	}
+ 
+@@ -1063,18 +1067,19 @@ func packagefile(pkg string) string {
+ // unixOS is the set of GOOS values matched by the "unix" build tag.
+ // This is the same list as in internal/syslist/syslist.go.
+ var unixOS = map[string]bool{
+-	"aix":       true,
+-	"android":   true,
+-	"darwin":    true,
+-	"dragonfly": true,
+-	"freebsd":   true,
+-	"hurd":      true,
+-	"illumos":   true,
+-	"ios":       true,
+-	"linux":     true,
+-	"netbsd":    true,
+-	"openbsd":   true,
+-	"solaris":   true,
++	"aix":         true,
++	"android":     true,
++	"darwin":      true,
++	"dragonfly":   true,
++	"freebsd":     true,
++	"hurd":        true,
++	"illumos":     true,
++	"ios":         true,
++	"linux":       true,
++	"openharmony": true,
++	"netbsd":      true,
++	"openbsd":     true,
++	"solaris":     true,
+ }
+ 
+ // matchtag reports whether the tag matches this build.
+@@ -1083,7 +1088,7 @@ func matchtag(tag string) bool {
+ 	case "gc", "cmd_go_bootstrap", "go1.1":
+ 		return true
+ 	case "linux":
+-		return goos == "linux" || goos == "android"
++		return goos == "linux" || goos == "android" || goos == "openharmony"
+ 	case "solaris":
+ 		return goos == "solaris" || goos == "illumos"
+ 	case "darwin":
+@@ -1801,6 +1806,7 @@ var cgoEnabled = map[string]bool{
+ 	"netbsd/amd64":    true,
+ 	"netbsd/arm":      true,
+ 	"netbsd/arm64":    true,
++	"openharmony/arm64": true,
+ 	"openbsd/386":     true,
+ 	"openbsd/amd64":   true,
+ 	"openbsd/arm":     true,
+@@ -1829,14 +1835,15 @@ var broken = map[string]bool{
+ 
+ // List of platforms which are first class ports. See go.dev/issue/38874.
+ var firstClass = map[string]bool{
+-	"darwin/amd64":  true,
+-	"darwin/arm64":  true,
+-	"linux/386":     true,
+-	"linux/amd64":   true,
+-	"linux/arm":     true,
+-	"linux/arm64":   true,
+-	"windows/386":   true,
+-	"windows/amd64": true,
++	"darwin/amd64":      true,
++	"darwin/arm64":      true,
++	"linux/386":         true,
++	"linux/amd64":       true,
++	"linux/arm":         true,
++	"linux/arm64":       true,
++	"windows/386":       true,
++	"windows/amd64":     true,
++	"openharmony/arm64": true,
+ }
+ 
+ // We only need CC if cgo is forced on, or if the platform requires external linking.
+diff --git a/src/cmd/go/internal/bug/bug.go b/src/cmd/go/internal/bug/bug.go
+index f967e9a8ef572540f8d17e51f0184018c6b4a25e..e00636b9d7788e363f3a5529e8f638dfebf6f9bc 100644
+--- a/src/cmd/go/internal/bug/bug.go
++++ b/src/cmd/go/internal/bug/bug.go
+@@ -124,8 +124,10 @@ func printOSDetails(w io.Writer) {
+ 		printCmdOut(w, "", "sw_vers")
+ 	case "linux":
+ 		printCmdOut(w, "uname -sr: ", "uname", "-sr")
+-		printCmdOut(w, "", "lsb_release", "-a")
+-		printGlibcVersion(w)
++		if !runtime.IsOpenharmony {
++			printCmdOut(w, "", "lsb_release", "-a")
++			printGlibcVersion(w)
++		}
+ 	case "openbsd", "netbsd", "freebsd", "dragonfly":
+ 		printCmdOut(w, "uname -v: ", "uname", "-v")
+ 	case "illumos", "solaris":
+diff --git a/src/cmd/go/internal/cfg/cfg.go b/src/cmd/go/internal/cfg/cfg.go
+index a4edd854f1d35a787b4768c00ed3688a42948d5e..c5032b1ccb5302719ba338549ec0d5d211201c57 100644
+--- a/src/cmd/go/internal/cfg/cfg.go
++++ b/src/cmd/go/internal/cfg/cfg.go
+@@ -264,7 +264,9 @@ func SetGOROOT(goroot string, isTestGo bool) {
+ 			installedGOARCH = testArch
+ 		}
+ 	}
+-
++	if runtime.IsOpenharmony {
++		installedGOOS = "openharmony"
++	}
+ 	if runtime.Compiler != "gccgo" {
+ 		if goroot == "" {
+ 			build.ToolDir = ""
+diff --git a/src/cmd/go/internal/envcmd/env.go b/src/cmd/go/internal/envcmd/env.go
+index d345a36863232ef0f0334443699b893b5c132421..1655883e1a5f1a7f937e54b0be7053d9ac1e7467 100644
+--- a/src/cmd/go/internal/envcmd/env.go
++++ b/src/cmd/go/internal/envcmd/env.go
+@@ -78,6 +78,10 @@ var (
+ 
+ func MkEnv() []cfg.EnvVar {
+ 	envFile, envFileChanged, _ := cfg.EnvFile()
++	goos := runtime.GOOS
++	if runtime.IsOpenharmony {
++		goos = "openharmony"
++	}
+ 	env := []cfg.EnvVar{
+ 		// NOTE: Keep this list (and in general, all lists in source code) sorted by name.
+ 		{Name: "GO111MODULE", Value: cfg.Getenv("GO111MODULE")},
+@@ -100,7 +104,7 @@ func MkEnv() []cfg.EnvVar {
+ 		{Name: "GOFIPS140", Value: cfg.GOFIPS140, Changed: cfg.GOFIPS140Changed},
+ 		{Name: "GOFLAGS", Value: cfg.Getenv("GOFLAGS")},
+ 		{Name: "GOHOSTARCH", Value: runtime.GOARCH},
+-		{Name: "GOHOSTOS", Value: runtime.GOOS},
++		{Name: "GOHOSTOS", Value: goos},
+ 		{Name: "GOINSECURE", Value: cfg.GOINSECURE},
+ 		{Name: "GOMODCACHE", Value: cfg.GOMODCACHE, Changed: cfg.GOMODCACHEChanged},
+ 		{Name: "GONOPROXY", Value: cfg.GONOPROXY, Changed: cfg.GONOPROXYChanged},
+diff --git a/src/cmd/go/internal/imports/build.go b/src/cmd/go/internal/imports/build.go
+index 6a8b7a84cd41531d11a61febc6ee74f54c872625..4946c4018b5adfbe223cdea4b03e40401631db69 100644
+--- a/src/cmd/go/internal/imports/build.go
++++ b/src/cmd/go/internal/imports/build.go
+@@ -208,7 +208,7 @@ func matchTag(name string, tags map[string]bool, prefer bool) bool {
+ 
+ 	switch name {
+ 	case "linux":
+-		return tags["android"]
++		return tags["android"] || tags["openharmony"]
+ 	case "solaris":
+ 		return tags["illumos"]
+ 	case "darwin":
+diff --git a/src/cmd/go/internal/load/pkg.go b/src/cmd/go/internal/load/pkg.go
+index e2a77d7d7df85b66fe4af562ec7387547f63b738..03f0e1432cf52ba7ec1d91e597f36c2c49edbbe9 100644
+--- a/src/cmd/go/internal/load/pkg.go
++++ b/src/cmd/go/internal/load/pkg.go
+@@ -1831,7 +1831,11 @@ func (p *Package) load(loaderstate *modload.State, ctx context.Context, opts Pac
+ 		}
+ 		elem := p.DefaultExecName() + cfg.ExeSuffix
+ 		full := filepath.Join(cfg.BuildContext.GOOS+"_"+cfg.BuildContext.GOARCH, elem)
+-		if cfg.BuildContext.GOOS != runtime.GOOS || cfg.BuildContext.GOARCH != runtime.GOARCH {
++		gohostos := runtime.GOOS
++		if runtime.IsOpenharmony {
++			gohostos = "openharmony"
++		}
++		if cfg.BuildContext.GOOS != gohostos || cfg.BuildContext.GOARCH != runtime.GOARCH {
+ 			// Install cross-compiled binaries to subdirectories of bin.
+ 			elem = full
+ 		}
+diff --git a/src/cmd/go/internal/modindex/build.go b/src/cmd/go/internal/modindex/build.go
+index 053e04dfe599e9bfcddb8cb368d77f3af9f8e114..16ce50ea46bf392c6dbfefd0fff0086692782473 100644
+--- a/src/cmd/go/internal/modindex/build.go
++++ b/src/cmd/go/internal/modindex/build.go
+@@ -693,6 +693,9 @@ func (ctxt *Context) matchTag(name string, allTags map[string]bool) bool {
+ 	if ctxt.GOOS == "ios" && name == "darwin" {
+ 		return true
+ 	}
++	if ctxt.GOOS == "openharmony" && name == "linux" {
++		return true
++	}
+ 	if name == "unix" && syslist.UnixOS[ctxt.GOOS] {
+ 		return true
+ 	}
+diff --git a/src/cmd/go/internal/work/exec.go b/src/cmd/go/internal/work/exec.go
+index 01591c9c9bbceb78be6bf23b52483507682c89f0..a19eee0a56f1f34ab3bb71940891cd0982298ca5 100644
+--- a/src/cmd/go/internal/work/exec.go
++++ b/src/cmd/go/internal/work/exec.go
+@@ -990,7 +990,7 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
+ 	// This is read by readGccgoArchive in cmd/internal/buildid/buildid.go.
+ 	if a.buildID != "" && cfg.BuildToolchainName == "gccgo" {
+ 		switch cfg.Goos {
+-		case "aix", "android", "dragonfly", "freebsd", "illumos", "linux", "netbsd", "openbsd", "solaris":
++		case "aix", "android", "dragonfly", "freebsd", "illumos", "linux", "netbsd", "openbsd", "solaris", "openharmony":
+ 			asmfile, err := b.gccgoBuildIDFile(a)
+ 			if err != nil {
+ 				return err
+@@ -3567,7 +3567,7 @@ func swigOneOutputs(file, objdir string, cxx bool) (outGo, outC string) {
+ // systems that normally use gold or the GNU linker.
+ func (b *Builder) disableBuildID(ldflags []string) []string {
+ 	switch cfg.Goos {
+-	case "android", "dragonfly", "linux", "netbsd":
++	case "android", "dragonfly", "linux", "netbsd", "openharmony":
+ 		ldflags = append(ldflags, "-Wl,--build-id=none")
+ 	}
+ 	return ldflags
+diff --git a/src/cmd/go/internal/work/gccgo.go b/src/cmd/go/internal/work/gccgo.go
+index 276e082b71ba55c209a386dfbe8a3704ab471452..799e828a23f6216825a4d18eff486913da78504a 100644
+--- a/src/cmd/go/internal/work/gccgo.go
++++ b/src/cmd/go/internal/work/gccgo.go
+@@ -426,7 +426,7 @@ func (tools gccgoToolchain) link(b *Builder, root *Action, out, importcfg string
+ 		// On systems that normally use gold or the GNU linker,
+ 		// use the --build-id option to write a GNU build ID note.
+ 		switch cfg.Goos {
+-		case "android", "dragonfly", "linux", "netbsd":
++		case "android", "dragonfly", "linux", "netbsd", "openharmony":
+ 			ldflags = append(ldflags, fmt.Sprintf("-Wl,--build-id=0x%x", root.buildID))
+ 		}
+ 	}
+@@ -451,7 +451,7 @@ func (tools gccgoToolchain) link(b *Builder, root *Action, out, importcfg string
+ 	goLibBegin := str.StringList(wholeArchive, "-lgolibbegin", noWholeArchive)
+ 	switch buildmode {
+ 	case "exe":
+-		if usesCgo && cfg.Goos == "linux" {
++		if usesCgo && (cfg.Goos == "linux" || cfg.Goos == "openharmony") {
+ 			ldflags = append(ldflags, "-Wl,-E")
+ 		}
+ 
+diff --git a/src/cmd/internal/buildid/note.go b/src/cmd/internal/buildid/note.go
+index e0e8683c8efcea81f15f6a4ebbe29651cbe3f10f..28d36f351aa8c5a5a8411637fe21ca694d72416a 100644
+--- a/src/cmd/internal/buildid/note.go
++++ b/src/cmd/internal/buildid/note.go
+@@ -36,6 +36,10 @@ func ReadELFNote(filename, name string, typ int32) ([]byte, error) {
+ 		if sect.Type != elf.SHT_NOTE {
+ 			continue
+ 		}
++		if sect.Name == ".note.ohos.ident" {
++			continue // If the field is .note.ohos.ident, skip the field and do not parse it.
++		}
++
+ 		r := sect.Open()
+ 		for {
+ 			var namesize, descsize, noteType int32
+diff --git a/src/cmd/internal/objabi/head.go b/src/cmd/internal/objabi/head.go
+index 3109b5cb23f12ae3e7a89edd9c37cfe3c036df7b..e50648ec77742f7f35a565b04ec36cffd65fdf49 100644
+--- a/src/cmd/internal/objabi/head.go
++++ b/src/cmd/internal/objabi/head.go
+@@ -63,7 +63,7 @@ func (h *HeadType) Set(s string) error {
+ 		*h = Hfreebsd
+ 	case "js":
+ 		*h = Hjs
+-	case "linux", "android":
++	case "linux", "android", "openharmony":
+ 		*h = Hlinux
+ 	case "netbsd":
+ 		*h = Hnetbsd
+diff --git a/src/go/build/build.go b/src/go/build/build.go
+index 69e7191f0a5e3b673da634914b27952500769c3c..50b6c157be8b311979d667a121adbabf67dad72c 100644
+--- a/src/go/build/build.go
++++ b/src/go/build/build.go
+@@ -368,7 +368,7 @@ func defaultContext() Context {
+ 		c.CgoEnabled = false
+ 	default:
+ 		// cgo must be explicitly enabled for cross compilation builds
+-		if runtime.GOARCH == c.GOARCH && runtime.GOOS == c.GOOS {
++		if runtime.GOARCH == c.GOARCH && (runtime.GOOS == c.GOOS || (runtime.IsOpenharmony && c.GOOS == "openharmony")) {
+ 			c.CgoEnabled = platform.CgoSupported(c.GOOS, c.GOARCH)
+ 			break
+ 		}
+@@ -1965,6 +1965,9 @@ func (ctxt *Context) matchTag(name string, allTags map[string]bool) bool {
+ 	if ctxt.GOOS == "ios" && name == "darwin" {
+ 		return true
+ 	}
++	if ctxt.GOOS == "openharmony" && name == "linux" {
++		return true
++	}
+ 	if name == "unix" && syslist.UnixOS[ctxt.GOOS] {
+ 		return true
+ 	}
+diff --git a/src/go/build/gc.go b/src/go/build/gc.go
+index 434991f66ef80163b2a467a59939ab2f9dbed88a..348d878213a05fb8488f96a72ec844b1bcb42f19 100644
+--- a/src/go/build/gc.go
++++ b/src/go/build/gc.go
+@@ -13,5 +13,8 @@ import (
+ 
+ // getToolDir returns the default value of ToolDir.
+ func getToolDir() string {
++	if runtime.IsOpenharmony {
++		return filepath.Join(runtime.GOROOT(), "pkg/tool/openharmony_"+runtime.GOARCH)
++	}
+ 	return filepath.Join(runtime.GOROOT(), "pkg/tool/"+runtime.GOOS+"_"+runtime.GOARCH)
+ }
+diff --git a/src/internal/cpu/cpu_arm64_other.go b/src/internal/cpu/cpu_arm64_other.go
+index 44592cfcede8e19d9c9645246a21a48e9596f26e..bf255ef8942d3161e8da8c0766b7ffe6895bc025 100644
+--- a/src/internal/cpu/cpu_arm64_other.go
++++ b/src/internal/cpu/cpu_arm64_other.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build arm64 && !linux && !freebsd && !android && (!darwin || ios) && !openbsd
++//go:build arm64 && !linux && !freebsd && !android && (!darwin || ios) && !openbsd && !openharmony
+ 
+ package cpu
+ 
+diff --git a/src/internal/goos/gengoos.go b/src/internal/goos/gengoos.go
+index e0d4d38e898e890c7b0c20a41d5562b0301f9f21..206de6b7a14268893995dead6bf6ba683a7aa627 100644
+--- a/src/internal/goos/gengoos.go
++++ b/src/internal/goos/gengoos.go
+@@ -42,7 +42,7 @@ func main() {
+ 		}
+ 		var tags []string
+ 		if target == "linux" {
+-			tags = append(tags, "!android") // must explicitly exclude android for linux
++			tags = append(tags, []string{"!android", "!openharmony"}...) // must explicitly exclude android for linux
+ 		}
+ 		if target == "solaris" {
+ 			tags = append(tags, "!illumos") // must explicitly exclude illumos for solaris
+@@ -55,7 +55,11 @@ func main() {
+ 		fmt.Fprintf(&buf, "// Code generated by gengoos.go using 'go generate'. DO NOT EDIT.\n\n")
+ 		fmt.Fprintf(&buf, "//go:build %s\n\n", strings.Join(tags, " && "))
+ 		fmt.Fprintf(&buf, "package goos\n\n")
+-		fmt.Fprintf(&buf, "const GOOS = `%s`\n\n", target)
++		if target == "openharmony" {
++			fmt.Fprintf(&buf, "const GOOS = `linux`\n\n")
++		} else {
++			fmt.Fprintf(&buf, "const GOOS = `%s`\n\n", target)
++		}
+ 		for _, goos := range gooses {
+ 			value := 0
+ 			if goos == target {
+diff --git a/src/internal/goos/zgoos_aix.go b/src/internal/goos/zgoos_aix.go
+index 24e05c933e5e752cadea93db410ef012ee137562..7b7bf77d188bdda775beaca4295d4c23a1338d26 100644
+--- a/src/internal/goos/zgoos_aix.go
++++ b/src/internal/goos/zgoos_aix.go
+@@ -18,6 +18,7 @@ const IsJs = 0
+ const IsLinux = 0
+ const IsNacl = 0
+ const IsNetbsd = 0
++const IsOpenharmony = 0
+ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+diff --git a/src/internal/goos/zgoos_android.go b/src/internal/goos/zgoos_android.go
+index 3c4a318590a8bb903588994922bf5f772c774562..b97c96f382ef5e83c64e688c3740e4fb3a2302d4 100644
+--- a/src/internal/goos/zgoos_android.go
++++ b/src/internal/goos/zgoos_android.go
+@@ -18,6 +18,7 @@ const IsJs = 0
+ const IsLinux = 0
+ const IsNacl = 0
+ const IsNetbsd = 0
++const IsOpenharmony = 0
+ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+diff --git a/src/internal/goos/zgoos_darwin.go b/src/internal/goos/zgoos_darwin.go
+index 10b14998955126a439dca5a1d223fb6356df22c7..ea678d62d84e76eb0b523c307dc618ad21d2d76b 100644
+--- a/src/internal/goos/zgoos_darwin.go
++++ b/src/internal/goos/zgoos_darwin.go
+@@ -18,6 +18,7 @@ const IsJs = 0
+ const IsLinux = 0
+ const IsNacl = 0
+ const IsNetbsd = 0
++const IsOpenharmony = 0
+ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+diff --git a/src/internal/goos/zgoos_dragonfly.go b/src/internal/goos/zgoos_dragonfly.go
+index b92d1269f1f2864a80f41620d237711e54fc325f..58a8317ea8a6eb9d1d3b9c3a7bdec87e0d863fe3 100644
+--- a/src/internal/goos/zgoos_dragonfly.go
++++ b/src/internal/goos/zgoos_dragonfly.go
+@@ -18,6 +18,7 @@ const IsJs = 0
+ const IsLinux = 0
+ const IsNacl = 0
+ const IsNetbsd = 0
++const IsOpenharmony = 0
+ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+diff --git a/src/internal/goos/zgoos_freebsd.go b/src/internal/goos/zgoos_freebsd.go
+index f547591ab1e521268fce6897cfd80f8f8a8ff3cd..300015d81899677627d3ea8ab64cc00feb19b3e3 100644
+--- a/src/internal/goos/zgoos_freebsd.go
++++ b/src/internal/goos/zgoos_freebsd.go
+@@ -18,6 +18,7 @@ const IsJs = 0
+ const IsLinux = 0
+ const IsNacl = 0
+ const IsNetbsd = 0
++const IsOpenharmony = 0
+ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+diff --git a/src/internal/goos/zgoos_hurd.go b/src/internal/goos/zgoos_hurd.go
+index 1189d65d74599e7eb03d3b10196d72e53693905b..4360b452e802f40dc528396a1b85509b7b1ca410 100644
+--- a/src/internal/goos/zgoos_hurd.go
++++ b/src/internal/goos/zgoos_hurd.go
+@@ -18,6 +18,7 @@ const IsJs = 0
+ const IsLinux = 0
+ const IsNacl = 0
+ const IsNetbsd = 0
++const IsOpenharmony = 0
+ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+diff --git a/src/internal/goos/zgoos_illumos.go b/src/internal/goos/zgoos_illumos.go
+index 4f0254081c31f1ccd572d99b760813b86c4b51e6..f9ea2275f0f196aa87192d587699a288ddedb905 100644
+--- a/src/internal/goos/zgoos_illumos.go
++++ b/src/internal/goos/zgoos_illumos.go
+@@ -18,6 +18,7 @@ const IsJs = 0
+ const IsLinux = 0
+ const IsNacl = 0
+ const IsNetbsd = 0
++const IsOpenharmony = 0
+ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+diff --git a/src/internal/goos/zgoos_ios.go b/src/internal/goos/zgoos_ios.go
+index 02f3586fa4017755f8e74cbe1a7be5182e9c22d8..c72b9163b54c5935ed173a3244aec24d5dfba2f8 100644
+--- a/src/internal/goos/zgoos_ios.go
++++ b/src/internal/goos/zgoos_ios.go
+@@ -18,6 +18,7 @@ const IsJs = 0
+ const IsLinux = 0
+ const IsNacl = 0
+ const IsNetbsd = 0
++const IsOpenharmony = 0
+ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+diff --git a/src/internal/goos/zgoos_js.go b/src/internal/goos/zgoos_js.go
+index 481874189199116e973c1ae562648ff6ef060c8a..be6fe8836820b337ce25179153243483e800748b 100644
+--- a/src/internal/goos/zgoos_js.go
++++ b/src/internal/goos/zgoos_js.go
+@@ -18,6 +18,7 @@ const IsJs = 1
+ const IsLinux = 0
+ const IsNacl = 0
+ const IsNetbsd = 0
++const IsOpenharmony = 0
+ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+diff --git a/src/internal/goos/zgoos_linux.go b/src/internal/goos/zgoos_linux.go
+index 6f4d4e07530a92a6d9ef8eeb62e65cb5ed145e14..4cf6a731ff7a3c0739b7ec13fae50831d10caae0 100644
+--- a/src/internal/goos/zgoos_linux.go
++++ b/src/internal/goos/zgoos_linux.go
+@@ -1,6 +1,6 @@
+ // Code generated by gengoos.go using 'go generate'. DO NOT EDIT.
+ 
+-//go:build !android && linux
++//go:build !android && !openharmony && linux
+ 
+ package goos
+ 
+@@ -18,6 +18,7 @@ const IsJs = 0
+ const IsLinux = 1
+ const IsNacl = 0
+ const IsNetbsd = 0
++const IsOpenharmony = 0
+ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+diff --git a/src/internal/goos/zgoos_netbsd.go b/src/internal/goos/zgoos_netbsd.go
+index 948603df0df73bcc7c6243e0e30495cc59418bd3..4cceaf23a9ab50b83af4bea618d562b0fbd9b12f 100644
+--- a/src/internal/goos/zgoos_netbsd.go
++++ b/src/internal/goos/zgoos_netbsd.go
+@@ -18,6 +18,7 @@ const IsJs = 0
+ const IsLinux = 0
+ const IsNacl = 0
+ const IsNetbsd = 1
++const IsOpenharmony = 0
+ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+diff --git a/src/internal/goos/zgoos_openbsd.go b/src/internal/goos/zgoos_openbsd.go
+index f4b201457b59a41315657a98bb6409057836b941..6321ce33d1a57bf2ed555a102299eb375140cbeb 100644
+--- a/src/internal/goos/zgoos_openbsd.go
++++ b/src/internal/goos/zgoos_openbsd.go
+@@ -18,6 +18,7 @@ const IsJs = 0
+ const IsLinux = 0
+ const IsNacl = 0
+ const IsNetbsd = 0
++const IsOpenharmony = 0
+ const IsOpenbsd = 1
+ const IsPlan9 = 0
+ const IsSolaris = 0
+diff --git a/src/internal/goos/zgoos_openharmony.go b/src/internal/goos/zgoos_openharmony.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..fbbc5908c260ab86f43af133dda86b16eabced0e
+--- /dev/null
++++ b/src/internal/goos/zgoos_openharmony.go
+@@ -0,0 +1,27 @@
++// Code generated by gengoos.go using 'go generate'. DO NOT EDIT.
++
++//go:build openharmony
++
++package goos
++
++const GOOS = `linux`
++
++const IsAix = 0
++const IsAndroid = 0
++const IsDarwin = 0
++const IsDragonfly = 0
++const IsFreebsd = 0
++const IsHurd = 0
++const IsIllumos = 0
++const IsIos = 0
++const IsJs = 0
++const IsLinux = 0
++const IsNacl = 0
++const IsNetbsd = 0
++const IsOpenharmony = 1
++const IsOpenbsd = 0
++const IsPlan9 = 0
++const IsSolaris = 0
++const IsWasip1 = 0
++const IsWindows = 0
++const IsZos = 0
+diff --git a/src/internal/goos/zgoos_plan9.go b/src/internal/goos/zgoos_plan9.go
+index 95572dff37067da0cdbd00df59ec34de9f997e57..9f1248aaa3b809a1b9f91a575953f6e9c0ebc32b 100644
+--- a/src/internal/goos/zgoos_plan9.go
++++ b/src/internal/goos/zgoos_plan9.go
+@@ -18,6 +18,7 @@ const IsJs = 0
+ const IsLinux = 0
+ const IsNacl = 0
+ const IsNetbsd = 0
++const IsOpenharmony = 0
+ const IsOpenbsd = 0
+ const IsPlan9 = 1
+ const IsSolaris = 0
+diff --git a/src/internal/goos/zgoos_solaris.go b/src/internal/goos/zgoos_solaris.go
+index c7058260f8e0d166817ed8a7daa20696bfbe3ded..3fc304b63c8035e59ead914aa766662d1919cc94 100644
+--- a/src/internal/goos/zgoos_solaris.go
++++ b/src/internal/goos/zgoos_solaris.go
+@@ -18,6 +18,7 @@ const IsJs = 0
+ const IsLinux = 0
+ const IsNacl = 0
+ const IsNetbsd = 0
++const IsOpenharmony = 0
+ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 1
+diff --git a/src/internal/goos/zgoos_wasip1.go b/src/internal/goos/zgoos_wasip1.go
+index ae35eebac6142b817ff4bb80333c3caa7286376a..ef871cc4b6a3379bab8cb598afa7a5ad115cfe24 100644
+--- a/src/internal/goos/zgoos_wasip1.go
++++ b/src/internal/goos/zgoos_wasip1.go
+@@ -18,6 +18,7 @@ const IsJs = 0
+ const IsLinux = 0
+ const IsNacl = 0
+ const IsNetbsd = 0
++const IsOpenharmony = 0
+ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+diff --git a/src/internal/goos/zgoos_windows.go b/src/internal/goos/zgoos_windows.go
+index f89f4cf82946594325e8b4221a27ce68c2faf806..2b298157f9d6cc0e04bbbafaa9c0f4053f4c3c7f 100644
+--- a/src/internal/goos/zgoos_windows.go
++++ b/src/internal/goos/zgoos_windows.go
+@@ -18,6 +18,7 @@ const IsJs = 0
+ const IsLinux = 0
+ const IsNacl = 0
+ const IsNetbsd = 0
++const IsOpenharmony = 0
+ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+diff --git a/src/internal/goos/zgoos_zos.go b/src/internal/goos/zgoos_zos.go
+index 29fb0f8babbbd0110366839ce261b98016b4c9e6..942b1c8bfeaa5ffe68f3875db7e74e8c487e3486 100644
+--- a/src/internal/goos/zgoos_zos.go
++++ b/src/internal/goos/zgoos_zos.go
+@@ -18,6 +18,7 @@ const IsJs = 0
+ const IsLinux = 0
+ const IsNacl = 0
+ const IsNetbsd = 0
++const IsOpenharmony = 0
+ const IsOpenbsd = 0
+ const IsPlan9 = 0
+ const IsSolaris = 0
+diff --git a/src/internal/platform/supported.go b/src/internal/platform/supported.go
+index 778d727086ac498e6aaac90c60c8f4a2cd3fe4ba..a8db5de4812acb0b95ab2508c4421328e0ef241c 100644
+--- a/src/internal/platform/supported.go
++++ b/src/internal/platform/supported.go
+@@ -105,6 +105,8 @@ func MustLinkExternal(goos, goarch string, withCgo bool) bool {
+ 			// set up by the dynamic linker, so internal cgo linking
+ 			// doesn't work. Test case is "go test runtime/cgo".
+ 			return true
++		case "openharmony":
++			return true
+ 		}
+ 	}
+ 
+@@ -159,6 +161,8 @@ func BuildModeSupported(compiler, buildmode, goos, goarch string) bool {
+ 			}
+ 		case "freebsd":
+ 			return goarch == "amd64"
++		case "openharmony":
++			return goarch == "arm64"
+ 		}
+ 		return false
+ 
+@@ -169,7 +173,8 @@ func BuildModeSupported(compiler, buildmode, goos, goarch string) bool {
+ 			"freebsd/amd64",
+ 			"darwin/amd64", "darwin/arm64",
+ 			"windows/amd64", "windows/386", "windows/arm64",
+-			"wasip1/wasm":
++			"wasip1/wasm",
++			"openharmony/arm64":
+ 			return true
+ 		}
+ 		return false
+diff --git a/src/internal/platform/zosarch.go b/src/internal/platform/zosarch.go
+index a2f5b22ea9a6560401f4d6840fecae5de564c5c3..a8be573e548381302ddabc9a39c655dd5bbb2469 100644
+--- a/src/internal/platform/zosarch.go
++++ b/src/internal/platform/zosarch.go
+@@ -50,6 +50,7 @@ var List = []OSArch{
+ 	{"openbsd", "mips64"},
+ 	{"openbsd", "ppc64"},
+ 	{"openbsd", "riscv64"},
++	{"openharmony", "arm64"},
+ 	{"plan9", "386"},
+ 	{"plan9", "amd64"},
+ 	{"plan9", "arm"},
+@@ -61,54 +62,55 @@ var List = []OSArch{
+ }
+ 
+ var distInfo = map[OSArch]osArchInfo{
+-	{"aix", "ppc64"}:       {CgoSupported: true},
+-	{"android", "386"}:     {CgoSupported: true},
+-	{"android", "amd64"}:   {CgoSupported: true},
+-	{"android", "arm"}:     {CgoSupported: true},
+-	{"android", "arm64"}:   {CgoSupported: true},
+-	{"darwin", "amd64"}:    {CgoSupported: true, FirstClass: true},
+-	{"darwin", "arm64"}:    {CgoSupported: true, FirstClass: true},
+-	{"dragonfly", "amd64"}: {CgoSupported: true},
+-	{"freebsd", "386"}:     {CgoSupported: true},
+-	{"freebsd", "amd64"}:   {CgoSupported: true},
+-	{"freebsd", "arm"}:     {CgoSupported: true},
+-	{"freebsd", "arm64"}:   {CgoSupported: true},
+-	{"freebsd", "riscv64"}: {CgoSupported: true, Broken: true},
+-	{"illumos", "amd64"}:   {CgoSupported: true},
+-	{"ios", "amd64"}:       {CgoSupported: true},
+-	{"ios", "arm64"}:       {CgoSupported: true},
+-	{"js", "wasm"}:         {},
+-	{"linux", "386"}:       {CgoSupported: true, FirstClass: true},
+-	{"linux", "amd64"}:     {CgoSupported: true, FirstClass: true},
+-	{"linux", "arm"}:       {CgoSupported: true, FirstClass: true},
+-	{"linux", "arm64"}:     {CgoSupported: true, FirstClass: true},
+-	{"linux", "loong64"}:   {CgoSupported: true},
+-	{"linux", "mips"}:      {CgoSupported: true},
+-	{"linux", "mips64"}:    {CgoSupported: true},
+-	{"linux", "mips64le"}:  {CgoSupported: true},
+-	{"linux", "mipsle"}:    {CgoSupported: true},
+-	{"linux", "ppc64"}:     {},
+-	{"linux", "ppc64le"}:   {CgoSupported: true},
+-	{"linux", "riscv64"}:   {CgoSupported: true},
+-	{"linux", "s390x"}:     {CgoSupported: true},
+-	{"linux", "sparc64"}:   {CgoSupported: true, Broken: true},
+-	{"netbsd", "386"}:      {CgoSupported: true},
+-	{"netbsd", "amd64"}:    {CgoSupported: true},
+-	{"netbsd", "arm"}:      {CgoSupported: true},
+-	{"netbsd", "arm64"}:    {CgoSupported: true},
+-	{"openbsd", "386"}:     {CgoSupported: true},
+-	{"openbsd", "amd64"}:   {CgoSupported: true},
+-	{"openbsd", "arm"}:     {CgoSupported: true},
+-	{"openbsd", "arm64"}:   {CgoSupported: true},
+-	{"openbsd", "mips64"}:  {CgoSupported: true, Broken: true},
+-	{"openbsd", "ppc64"}:   {},
+-	{"openbsd", "riscv64"}: {CgoSupported: true},
+-	{"plan9", "386"}:       {},
+-	{"plan9", "amd64"}:     {},
+-	{"plan9", "arm"}:       {},
+-	{"solaris", "amd64"}:   {CgoSupported: true},
+-	{"wasip1", "wasm"}:     {},
+-	{"windows", "386"}:     {CgoSupported: true, FirstClass: true},
+-	{"windows", "amd64"}:   {CgoSupported: true, FirstClass: true},
+-	{"windows", "arm64"}:   {CgoSupported: true},
++	{"aix", "ppc64"}:         {CgoSupported: true},
++	{"android", "386"}:       {CgoSupported: true},
++	{"android", "amd64"}:     {CgoSupported: true},
++	{"android", "arm"}:       {CgoSupported: true},
++	{"android", "arm64"}:     {CgoSupported: true},
++	{"darwin", "amd64"}:      {CgoSupported: true, FirstClass: true},
++	{"darwin", "arm64"}:      {CgoSupported: true, FirstClass: true},
++	{"dragonfly", "amd64"}:   {CgoSupported: true},
++	{"freebsd", "386"}:       {CgoSupported: true},
++	{"freebsd", "amd64"}:     {CgoSupported: true},
++	{"freebsd", "arm"}:       {CgoSupported: true},
++	{"freebsd", "arm64"}:     {CgoSupported: true},
++	{"freebsd", "riscv64"}:   {CgoSupported: true, Broken: true},
++	{"illumos", "amd64"}:     {CgoSupported: true},
++	{"ios", "amd64"}:         {CgoSupported: true},
++	{"ios", "arm64"}:         {CgoSupported: true},
++	{"js", "wasm"}:           {},
++	{"linux", "386"}:         {CgoSupported: true, FirstClass: true},
++	{"linux", "amd64"}:       {CgoSupported: true, FirstClass: true},
++	{"linux", "arm"}:         {CgoSupported: true, FirstClass: true},
++	{"linux", "arm64"}:       {CgoSupported: true, FirstClass: true},
++	{"linux", "loong64"}:     {CgoSupported: true},
++	{"linux", "mips"}:        {CgoSupported: true},
++	{"linux", "mips64"}:      {CgoSupported: true},
++	{"linux", "mips64le"}:    {CgoSupported: true},
++	{"linux", "mipsle"}:      {CgoSupported: true},
++	{"linux", "ppc64"}:       {},
++	{"linux", "ppc64le"}:     {CgoSupported: true},
++	{"linux", "riscv64"}:     {CgoSupported: true},
++	{"linux", "s390x"}:       {CgoSupported: true},
++	{"linux", "sparc64"}:     {CgoSupported: true, Broken: true},
++	{"netbsd", "386"}:        {CgoSupported: true},
++	{"netbsd", "amd64"}:      {CgoSupported: true},
++	{"netbsd", "arm"}:        {CgoSupported: true},
++	{"netbsd", "arm64"}:      {CgoSupported: true},
++	{"openbsd", "386"}:       {CgoSupported: true},
++	{"openbsd", "amd64"}:     {CgoSupported: true},
++	{"openbsd", "arm"}:       {CgoSupported: true},
++	{"openbsd", "arm64"}:     {CgoSupported: true},
++	{"openbsd", "mips64"}:    {CgoSupported: true, Broken: true},
++	{"openbsd", "ppc64"}:     {},
++	{"openbsd", "riscv64"}:   {CgoSupported: true},
++	{"openharmony", "arm64"}: {CgoSupported: true, FirstClass: true},
++	{"plan9", "386"}:         {},
++	{"plan9", "amd64"}:       {},
++	{"plan9", "arm"}:         {},
++	{"solaris", "amd64"}:     {CgoSupported: true},
++	{"wasip1", "wasm"}:       {},
++	{"windows", "386"}:       {CgoSupported: true, FirstClass: true},
++	{"windows", "amd64"}:     {CgoSupported: true, FirstClass: true},
++	{"windows", "arm64"}:     {CgoSupported: true},
+ }
+diff --git a/src/internal/syslist/syslist.go b/src/internal/syslist/syslist.go
+index 2349b6ea64a6d3ae1cc8b8a92820c4a78d38ba1e..6f0c7b88f12ba2ba6b02e7ddf0df373029fd24ec 100644
+--- a/src/internal/syslist/syslist.go
++++ b/src/internal/syslist/syslist.go
+@@ -15,42 +15,44 @@ package syslist
+ // Do not remove from this list, as it is used for filename matching.
+ // If you add an entry to this list, look at UnixOS, below.
+ var KnownOS = map[string]bool{
+-	"aix":       true,
+-	"android":   true,
+-	"darwin":    true,
+-	"dragonfly": true,
+-	"freebsd":   true,
+-	"hurd":      true,
+-	"illumos":   true,
+-	"ios":       true,
+-	"js":        true,
+-	"linux":     true,
+-	"nacl":      true,
+-	"netbsd":    true,
+-	"openbsd":   true,
+-	"plan9":     true,
+-	"solaris":   true,
+-	"wasip1":    true,
+-	"windows":   true,
+-	"zos":       true,
++	"aix":         true,
++	"android":     true,
++	"darwin":      true,
++	"dragonfly":   true,
++	"freebsd":     true,
++	"hurd":        true,
++	"illumos":     true,
++	"ios":         true,
++	"js":          true,
++	"linux":       true,
++	"nacl":        true,
++	"netbsd":      true,
++	"openharmony": true,
++	"openbsd":     true,
++	"plan9":       true,
++	"solaris":     true,
++	"wasip1":      true,
++	"windows":     true,
++	"zos":         true,
+ }
+ 
+ // UnixOS is the set of GOOS values matched by the "unix" build tag.
+ // This is not used for filename matching.
+ // This list also appears in cmd/dist/build.go.
+ var UnixOS = map[string]bool{
+-	"aix":       true,
+-	"android":   true,
+-	"darwin":    true,
+-	"dragonfly": true,
+-	"freebsd":   true,
+-	"hurd":      true,
+-	"illumos":   true,
+-	"ios":       true,
+-	"linux":     true,
+-	"netbsd":    true,
+-	"openbsd":   true,
+-	"solaris":   true,
++	"aix":         true,
++	"android":     true,
++	"darwin":      true,
++	"dragonfly":   true,
++	"freebsd":     true,
++	"hurd":        true,
++	"illumos":     true,
++	"ios":         true,
++	"linux":       true,
++	"netbsd":      true,
++	"openharmony": true,
++	"openbsd":     true,
++	"solaris":     true,
+ }
+ 
+ // KnownArch is the list of past, present, and future known GOARCH values.
+diff --git a/src/mime/type_openharmony.go b/src/mime/type_openharmony.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a904853ffa86c4a40d6ec4cf6ca29fc24cc6be0
+--- /dev/null
++++ b/src/mime/type_openharmony.go
+@@ -0,0 +1,9 @@
++// Copyright 2024 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package mime
++
++func init() {
++	typeFiles = append(typeFiles, "/system/etc/cups/share/mime/mime.types")
++}
+diff --git a/src/time/zoneinfo_openharmony.go b/src/time/zoneinfo_openharmony.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..782a2a3368d5f30a5fff002702f04712422dbba1
+--- /dev/null
++++ b/src/time/zoneinfo_openharmony.go
+@@ -0,0 +1,115 @@
++// Copyright 2024 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++// Parse the "tzdata" packed timezone file used on Openharmony.
++// The format is lifted from __tz.c in
++// openharmony/third_party_musl/porting/linux/user/src/time in the OHOS.
++
++package time
++
++import (
++	"errors"
++	"syscall"
++)
++
++var platformZoneSources = []string{
++	"/etc/zoneinfo/tzdata",
++}
++
++func initLocal() {
++	// consult $TZ to find the time zone to use.
++	// no $TZ means use the system default /etc/localtime.
++	// $TZ="" means use UTC.
++	// $TZ="foo" or $TZ=":foo" if foo is an absolute path, then the file pointed
++	// by foo will be used to initialize timezone; otherwise, file
++	// /usr/share/zoneinfo/foo will be used.
++
++	tz, ok := syscall.Getenv("TZ")
++	switch {
++	case !ok:
++		z, err := loadLocation("localtime", []string{"/etc"})
++		if err == nil {
++			localLoc = *z
++			localLoc.name = "Local"
++			return
++		}
++	case tz != "":
++		if tz[0] == ':' {
++			tz = tz[1:]
++		}
++		if tz != "" && tz[0] == '/' {
++			if z, err := loadLocation(tz, []string{""}); err == nil {
++				localLoc = *z
++				if tz == "/etc/localtime" {
++					localLoc.name = "Local"
++				} else {
++					localLoc.name = tz
++				}
++				return
++			}
++		} else if tz != "" && tz != "UTC" {
++			if z, err := loadLocation(tz, platformZoneSources); err == nil {
++				localLoc = *z
++				return
++			}
++		}
++	}
++
++	// Fall back to UTC.
++	localLoc.name = "UTC"
++}
++
++func init() {
++	loadTzinfoFromTzdata = ohosLoadTzinfoFromTzdata
++}
++
++func ohosLoadTzinfoFromTzdata(file, name string) ([]byte, error) {
++	const (
++		headersize = 12 + 3*4
++		namesize   = 40
++		entrysize  = namesize + 2*4
++	)
++	if len(name) > namesize {
++		return nil, errors.New(name + " is longer than the maximum zone name length (40 bytes)")
++	}
++	fd, err := open(file)
++	if err != nil {
++		return nil, err
++	}
++	defer closefd(fd)
++
++	buf := make([]byte, headersize)
++	if err := preadn(fd, buf, 0); err != nil {
++		return nil, errors.New("corrupt tzdata file " + file)
++	}
++	d := dataIO{buf, false}
++	if magic := d.read(6); string(magic) != "tzdata" {
++		return nil, errors.New("corrupt tzdata file " + file)
++	}
++	d = dataIO{buf[12:], false}
++	indexOff, _ := d.big4()
++	dataOff, _ := d.big4()
++	indexSize := dataOff - indexOff
++	entrycount := indexSize / entrysize
++	buf = make([]byte, indexSize)
++	if err := preadn(fd, buf, int(indexOff)); err != nil {
++		return nil, errors.New("corrupt tzdata file " + file)
++	}
++	for i := 0; i < int(entrycount); i++ {
++		entry := buf[i*entrysize : (i+1)*entrysize]
++		// len(name) <= namesize is checked at function entry
++		if string(entry[:len(name)]) != name {
++			continue
++		}
++		d := dataIO{entry[namesize:], false}
++		off, _ := d.big4()
++		size, _ := d.big4()
++		buf := make([]byte, size)
++		if err := preadn(fd, buf, int(off+dataOff)); err != nil {
++			return nil, errors.New("corrupt tzdata file " + file)
++		}
++		return buf, nil
++	}
++	return nil, syscall.ENOENT
++}
+diff --git a/src/time/zoneinfo_unix.go b/src/time/zoneinfo_unix.go
+index b52c67d069825ddcdac20a00abf145f7f7a82e55..bd978a1c62cdb1e575439b6a867310a36683baf5 100644
+--- a/src/time/zoneinfo_unix.go
++++ b/src/time/zoneinfo_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build unix && !ios && !android
++//go:build unix && !ios && !android && !openharmony
+ 
+ // Parse "zoneinfo" time zone file.
+ // This is a fairly standard file format used on OS X, Linux, BSD, Sun, and others.

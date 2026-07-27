@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "host": {
+    "os": "darwin",
+    "architecture": "arm64"
+  },
+  "ohosSdk": {
+    "apiLevel": 21,
+    "version": "6.0.1.112",
+    "ndkRootSource": "environment",
+    "clangVersion": "OHOS (dev) clang version 15.0.4 (llvm-project 15b1c2bd53b4c3961c7b75000251612d2cbfe2cf)",
+    "targetTriple": "aarch64-linux-ohos",
+    "compilerWrapper": "llvm/bin/aarch64-unknown-linux-ohos-clang"
+  },
+  "bootstrapGo": {
+    "officialRepository": "golang/go",
+    "donor": {
+      "version": "go1.22.6",
+      "source": "official Go binary archive",
+      "tagCommit": "cb4eee693c382bea4222f20837e26501d40ed892",
+      "archive": "https://go.dev/dl/go1.22.6.darwin-arm64.tar.gz",
+      "archiveSha256": "ebac39fd44fc22feed1bb519af431c84c55776e39b30f4fd62930da9c0cfd1e3"
+    },
+    "target": {
+      "version": "go1.24.6",
+      "source": "official Go binary archive",
+      "tagCommit": "7f36edc26d4e3becb6d9c9008ff00f260bb19055",
+      "archive": "https://go.dev/dl/go1.24.6.darwin-arm64.tar.gz",
+      "archiveSha256": "4e29202c49573b953be7cc3500e1f8d9e66ddd12faa8cf0939a4951411e09a2a"
+    }
+  },
+  "ohosGoPatchDonor": {
+    "repository": "OpenHarmony-SIG/ohos_golang_go",
+    "cloneUrl": "https://gitcode.com/openharmony-sig/ohos_golang_go.git",
+    "branch": "release-branch.go1.24",
+    "tag": "go1.24.5.ohosv1r1",
+    "commit": "2d8b23f6923100d8c90d8add9299da2c9d032a20",
+    "tree": "00197bc90aa4ed3aa1ae5bf5e065264faeb0e4bb",
+    "tagObjectType": "commit",
+    "tagSigned": false,
+    "baseGoVersion": "go1.24.5",
+    "upstreamBaseCommit": "9d828e80fa1f3cc52de60428cae446b35b576de8",
+    "patchHistoryBaseCommit": "0f5133b742bf61cda6c98b4cd1d313a330f13f32"
+  },
+  "targetGo": {
+    "repository": "golang/go",
+    "cloneUrl": "https://github.com/golang/go.git",
+    "tag": "go1.26.5",
+    "commit": "c19862e5f8415b4f24b189d065ed739517c548ba",
+    "sourceArchive": "https://go.dev/dl/go1.26.5.src.tar.gz",
+    "sourceArchiveSha256": "495be4bc87176ac567392e5b4116abd98466d33d7b49d41e764ccc6976b2dc42"
+  },
+  "tailscale": {
+    "repository": "tailscale/tailscale",
+    "tag": "v1.98.9",
+    "commit": "6c167d40fa37aeb51afa7ff336730670ea4762bf",
+    "declaredGoVersion": "1.26.5"
+  },
+  "patchSeries": {
+    "directory": "toolchains/ohos-go/patches",
+    "sha256Manifest": "toolchains/ohos-go/patches/SHA256SUMS",
+    "sha256ManifestHash": "1afe8e26119b5239f519dbbb587a4a10638db15ba714ffd97153479a63ccfab1"
+  },
+  "resolvedAt": "2026-07-28T00:00:00Z"
+}

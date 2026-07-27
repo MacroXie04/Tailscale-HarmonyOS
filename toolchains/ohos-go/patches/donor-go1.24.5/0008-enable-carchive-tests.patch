@@ -1,0 +1,40 @@
+From 7394b93da925ee203e2b353236388178226ac93f Mon Sep 17 00:00:00 2001
+From: Alexander Musman <alexander.musman@gmail.com>
+Date: Mon, 20 Jan 2025 08:32:18 +0300
+Subject: [PATCH] test: Enabled carchive_test.go on openharmony
+
+Enable testcarchive/carchive_test.go on openharmony
+
+For: [#33](https://gitcode.com/openharmony-sig/ohos_golang_go/issues/33)
+
+Signed-off-by: LuJing<lujing63@h-partners.com>
+---
+ src/cmd/cgo/internal/testcarchive/carchive_test.go | 8 ++------
+ 1 file changed, 2 insertions(+), 6 deletions(-)
+
+diff --git a/src/cmd/cgo/internal/testcarchive/carchive_test.go b/src/cmd/cgo/internal/testcarchive/carchive_test.go
+index 4cdc144e533860dbba88e72306fb26d9299d7b61..5c6d243b9b537dbb8ed57ab5a608886a542d935a 100644
+--- a/src/cmd/cgo/internal/testcarchive/carchive_test.go
++++ b/src/cmd/cgo/internal/testcarchive/carchive_test.go
+@@ -33,11 +33,7 @@ import (
+ 	"unicode"
+ )
+ 
+-var globalSkip = func(t testing.TB) {
+-	if runtime.IsOpenharmony {
+-		t.Skip("openharmony system use musllibc, runtime: c-archive builds fail with musllibc - go.dev/issue/13492")
+-	}
+-}
++var globalSkip = func(t testing.TB) {}
+ 
+ // Program to run.
+ var bin []string
+@@ -164,7 +160,7 @@ func testMain(m *testing.M) int {
+ 			if GOARCH == "arm64" {
+ 				libbase += "_shared"
+ 			}
+-		case "dragonfly", "freebsd", "linux", "netbsd", "openbsd", "solaris", "illumos":
++		case "dragonfly", "freebsd", "linux", "netbsd", "openbsd", "openharmony", "solaris", "illumos":
+ 			libbase += "_shared"
+ 		}
+ 	}

@@ -1,0 +1,37 @@
+From f2f4752a6fbaae3be5b3fc68bbc427715012367e Mon Sep 17 00:00:00 2001
+From: Hongzhe Xie <111697797+MacroXie04@users.noreply.github.com>
+Date: Tue, 28 Jul 2026 03:40:32 +0800
+Subject: [PATCH 5/7] go1.26: keep the OpenHarmony target experimental
+
+Do not classify the new target as a first-class Go port. The P1 target has
+compile/link evidence only and remains gated on real-device runtime tests.
+---
+ src/cmd/dist/build.go            | 1 -
+ src/internal/platform/zosarch.go | 2 +-
+ 2 files changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/src/cmd/dist/build.go b/src/cmd/dist/build.go
+index 229a22d8b7d4a1025b200e7415d98a2b10a10e65..48815f3e2a19ef7169b1beb962ec93d0504c845a 100644
+--- a/src/cmd/dist/build.go
++++ b/src/cmd/dist/build.go
+@@ -1843,7 +1843,6 @@ var firstClass = map[string]bool{
+ 	"linux/arm64":       true,
+ 	"windows/386":       true,
+ 	"windows/amd64":     true,
+-	"openharmony/arm64": true,
+ }
+ 
+ // We only need CC if cgo is forced on, or if the platform requires external linking.
+diff --git a/src/internal/platform/zosarch.go b/src/internal/platform/zosarch.go
+index a8be573e548381302ddabc9a39c655dd5bbb2469..f2e0abdce04c218d9db13de926d25bd4dcfac80e 100644
+--- a/src/internal/platform/zosarch.go
++++ b/src/internal/platform/zosarch.go
+@@ -104,7 +104,7 @@ var distInfo = map[OSArch]osArchInfo{
+ 	{"openbsd", "mips64"}:    {CgoSupported: true, Broken: true},
+ 	{"openbsd", "ppc64"}:     {},
+ 	{"openbsd", "riscv64"}:   {CgoSupported: true},
+-	{"openharmony", "arm64"}: {CgoSupported: true, FirstClass: true},
++	{"openharmony", "arm64"}: {CgoSupported: true},
+ 	{"plan9", "386"}:         {},
+ 	{"plan9", "amd64"}:       {},
+ 	{"plan9", "arm"}:         {},
