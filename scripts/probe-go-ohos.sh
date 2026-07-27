@@ -89,7 +89,7 @@ if [[ ${EXPERIMENTAL_STATUS} -eq 0 ]]; then
     --target=aarch64-linux-ohos \
     --sysroot="${SYSROOT}" \
     -I"${OUT_DIR}" \
-    "${PROBE_DIR}/loader.c" \
+    "${PROBE_DIR}/tests/loader.c" \
     -ldl \
     -pthread \
     -o "${OUT_DIR}/ts_go_probe_loader" >> "${LOG_FILE}" 2>&1

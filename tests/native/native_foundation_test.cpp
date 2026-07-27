@@ -4,6 +4,8 @@
  */
 
 #include "engine_abi.h"
+#include "data_path_manager.h"
+#include "probe_abi.h"
 #include "tailscale_harmony.h"
 #include "tun_worker.h"
 
@@ -30,6 +32,104 @@ namespace {
 using tailscale_harmony::TunStats;
 using tailscale_harmony::TunWorker;
 using namespace std::chrono_literals;
+
+class FakeGoProbeApi final : public tailscale_harmony::GoProbeApi {
+public:
+    ~FakeGoProbeApi() override
+    {
+        std::string ignored;
+        (void)Stop(&ignored);
+    }
+
+    tailscale_harmony::GoRuntimeInfo RuntimeInfo() const override
+    {
+        tailscale_harmony::GoRuntimeInfo info;
+        info.available = true;
+        info.shared_library_loaded = true;
+        info.mode = "GoProbe";
+        info.abi_version = 0x01000000U;
+        info.go_version = "go-test";
+        info.target_os = "openharmony";
+        info.target_architecture = "arm64";
+        return info;
+    }
+
+    bool Start(std::string *error) override
+    {
+        if (running_) {
+            if (error != nullptr) {
+                *error = "already running";
+            }
+            return false;
+        }
+        running_ = true;
+        stats_.running = true;
+        stats_.goroutines_started++;
+        return true;
+    }
+
+    bool AttachTunFd(int owned_fd, std::string *error) override
+    {
+        if (reject_attach_ || !running_ || owned_fd < 0 || owned_fd_ != -1) {
+            if (error != nullptr) {
+                *error = "attach rejected";
+            }
+            return false;
+        }
+        owned_fd_ = owned_fd;
+        return true;
+    }
+
+    bool RunStress(uint64_t iterations, std::string *error) override
+    {
+        if (!running_) {
+            if (error != nullptr) {
+                *error = "not running";
+            }
+            return false;
+        }
+        stats_.calls += iterations;
+        return true;
+    }
+
+    tailscale_harmony::GoProbeStats Stats() const override
+    {
+        return stats_;
+    }
+
+    bool Stop(std::string *error) noexcept override
+    {
+        if (owned_fd_ != -1) {
+            close(owned_fd_);
+            owned_fd_ = -1;
+        }
+        if (running_) {
+            stats_.goroutines_stopped++;
+        }
+        running_ = false;
+        stats_.running = false;
+        if (error != nullptr) {
+            error->clear();
+        }
+        return true;
+    }
+
+    int OwnedFd() const
+    {
+        return owned_fd_;
+    }
+
+    void SetRejectAttach(bool reject)
+    {
+        reject_attach_ = reject;
+    }
+
+private:
+    bool running_ = false;
+    bool reject_attach_ = false;
+    int owned_fd_ = -1;
+    tailscale_harmony::GoProbeStats stats_;
+};
 
 class UniqueFd {
 public:
@@ -480,6 +580,129 @@ void TestEngineAbiStubLifecycleAndOwnership()
     Require(tailscale_harmony::NativeSelfTest(), "native ABI self-test must pass");
 }
 
+void TestGoProbeAbiLayout()
+{
+    RequireEqual(
+        TS_PROBE_ABI_VERSION_CURRENT, uint32_t{0x01000000U},
+        "GoProbe ABI encoding");
+    RequireEqual(
+        sizeof(ts_probe_callbacks), size_t{40},
+        "GoProbe callback layout on the 64-bit target ABI");
+    RequireEqual(
+        sizeof(ts_probe_stats), size_t{96},
+        "GoProbe stats layout on the 64-bit target ABI");
+    RequireEqual(
+        static_cast<size_t>(TS_PROBE_CALLBACKS_HEADER_SIZE),
+        offsetof(ts_probe_callbacks, context),
+        "GoProbe callback header size");
+    RequireEqual(
+        static_cast<size_t>(TS_PROBE_STATS_HEADER_SIZE),
+        offsetof(ts_probe_stats, calls),
+        "GoProbe stats header size");
+}
+
+void TestDataPathReaderMutualExclusionAndGoOwnership()
+{
+    {
+        tailscale_harmony::DataPathManager stub_manager;
+        const tailscale_harmony::GoRuntimeInfo info = stub_manager.RuntimeInfo();
+        Require(!info.available, "Stub build must report GoProbe unavailable");
+        Require(info.mode == "Stub", "default host build must identify Stub mode");
+        std::string error;
+        Require(
+            !stub_manager.StartGoProbe(&error),
+            "Stub build must reject GoProbe start without fallback");
+        Require(
+            error.find("unavailable") != std::string::npos,
+            "Stub rejection must be explicit");
+    }
+
+    {
+        auto fake = std::make_unique<FakeGoProbeApi>();
+        tailscale_harmony::DataPathManager manager(std::move(fake));
+        SocketPair sockets = CreateSocketPair();
+        int error_code = 0;
+        std::string error;
+        Require(
+            manager.StartCppReader(sockets.reader.Get(), &error_code, &error),
+            "C++ reader must start");
+        Require(
+            !manager.StartGoProbe(&error),
+            "GoProbe must be rejected while the C++ reader owns the queue");
+        Require(
+            manager.ReaderMode() == tailscale_harmony::DataPathReaderMode::CppReader,
+            "rejected Go start must preserve C++ mode");
+        Require(manager.StopCppReader(&error), "C++ reader stop must succeed");
+    }
+
+    const size_t baseline = CountOpenDescriptors();
+    SocketPair sockets = CreateSocketPair();
+    auto fake = std::make_unique<FakeGoProbeApi>();
+    FakeGoProbeApi *fake_observer = fake.get();
+    tailscale_harmony::DataPathManager manager(std::move(fake));
+    std::string error;
+
+    Require(manager.StartGoProbe(&error), "GoProbe must start");
+    int error_code = 0;
+    Require(
+        !manager.StartCppReader(sockets.reader.Get(), &error_code, &error),
+        "C++ reader must be rejected while GoProbe owns the queue");
+    RequireEqual(error_code, EALREADY, "mutual-exclusion error code");
+
+    Require(
+        manager.AttachTunToGoProbe(sockets.reader.Get(), &error),
+        "GoProbe TUN attach must succeed");
+    Require(fake_observer->OwnedFd() >= 0, "GoProbe must own the transferred duplicate");
+    RequireEqual(
+        CountOpenDescriptors(), baseline + 3,
+        "attach must add exactly one close-on-exec duplicate");
+
+    sockets.reader.Reset();
+    Require(
+        fcntl(fake_observer->OwnedFd(), F_GETFD) != -1,
+        "Go-owned duplicate must survive caller descriptor close");
+    RequireEqual(
+        CountOpenDescriptors(), baseline + 2,
+        "closing the original must not close the Go-owned duplicate");
+    Require(
+        manager.RunGoStress(100, &error), "fake Go stress cycle must execute");
+    RequireEqual(manager.GoStats().calls, uint64_t{100}, "Go stress call count");
+
+    Require(manager.StopGoProbe(&error), "GoProbe stop must succeed");
+    RequireEqual(
+        CountOpenDescriptors(), baseline + 1,
+        "GoProbe stop must close exactly its transferred descriptor");
+    sockets.writer.Reset();
+    RequireEqual(CountOpenDescriptors(), baseline, "test peer cleanup");
+    Require(
+        manager.ReaderMode() == tailscale_harmony::DataPathReaderMode::None,
+        "GoProbe stop must release the reader mode");
+
+    const size_t failure_baseline = CountOpenDescriptors();
+    SocketPair rejected_sockets = CreateSocketPair();
+    auto rejecting_fake = std::make_unique<FakeGoProbeApi>();
+    FakeGoProbeApi *rejecting_observer = rejecting_fake.get();
+    rejecting_observer->SetRejectAttach(true);
+    tailscale_harmony::DataPathManager rejecting_manager(
+        std::move(rejecting_fake));
+    Require(rejecting_manager.StartGoProbe(&error), "rejecting fake must start");
+    Require(
+        !rejecting_manager.AttachTunToGoProbe(rejected_sockets.reader.Get(), &error),
+        "failed Go attach must be reported");
+    RequireEqual(
+        CountOpenDescriptors(), failure_baseline + 2,
+        "failed Go attach must close the unconsumed C++ duplicate");
+    RequireEqual(
+        rejecting_observer->OwnedFd(), -1,
+        "Go must not own a descriptor after rejected transfer");
+    Require(rejecting_manager.StopGoProbe(&error), "rejecting fake stop");
+    rejected_sockets.reader.Reset();
+    rejected_sockets.writer.Reset();
+    RequireEqual(
+        CountOpenDescriptors(), failure_baseline,
+        "failed-attach test must release all descriptors");
+}
+
 } // namespace
 
 int main()
@@ -493,6 +716,9 @@ int main()
         {"repeated start and stop", TestRepeatedStartStop},
         {"natural failure cleanup and restart", TestNaturalFailureCleanupAndRestart},
         {"engine ABI stub lifecycle and ownership", TestEngineAbiStubLifecycleAndOwnership},
+        {"GoProbe C ABI layout", TestGoProbeAbiLayout},
+        {"data-path reader mutual exclusion and Go ownership",
+         TestDataPathReaderMutualExclusionAndGoOwnership},
     };
 
     size_t passed = 0;
