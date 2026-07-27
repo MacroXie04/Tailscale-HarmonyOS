@@ -1,0 +1,43 @@
+# DevEco Studio / IntelliJ
+.idea/
+*.iml
+.hvigor/
+.deveco/
+local.properties
+
+# HarmonyOS build products
+build/
+**/build/
+**/.cxx/
+**/.test/
+**/libs/
+*.hap
+*.hsp
+*.har
+*.app
+
+# Package-manager caches
+node_modules/
+oh_modules/
+.ohpm/
+
+# Native host-test products and diagnostics
+out/
+cmake-build-*/
+*.dSYM/
+*.log
+docs/evidence/*.local.*
+
+# Signing material and secrets
+*.p12
+*.p7b
+*.cer
+*.pem
+*.key
+*.jks
+*.keystore
+signing-config.json5
+
+# OS metadata
+.DS_Store
+Thumbs.db

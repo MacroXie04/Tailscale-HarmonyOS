@@ -1,0 +1,14 @@
+{
+  "files": [
+    "**/*.ets"
+  ],
+  "ignore": [
+    "**/build/**/*",
+    "**/oh_modules/**/*",
+    "**/third_party/**/*"
+  ],
+  "ruleSet": [
+    "plugin:@typescript-eslint/recommended"
+  ],
+  "rules": {}
+}

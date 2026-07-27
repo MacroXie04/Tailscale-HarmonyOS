@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "Tailnet Client P0 application module.",
+  "main": "",
+  "author": "MacroXie04",
+  "license": "BSD-3-Clause",
+  "dependencies": {
+    "libtailscale_harmony.so": "file:../types/libtailscale_harmony"
+  }
+}

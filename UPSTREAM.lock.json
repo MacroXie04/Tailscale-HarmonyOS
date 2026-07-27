@@ -1,0 +1,17 @@
+{
+  "tailscaleCore": {
+    "repository": "tailscale/tailscale",
+    "tag": "v1.98.9",
+    "commit": "6c167d40fa37aeb51afa7ff336730670ea4762bf"
+  },
+  "tailscaleAndroidReference": {
+    "repository": "tailscale/tailscale-android",
+    "commit": "d911b8901a40143b8870612a7dc975d6261fcdac"
+  },
+  "resolvedAt": "2026-07-27T18:05:57Z",
+  "notes": [
+    "v1.98.9 was the latest non-draft, non-prerelease GitHub release at resolution time.",
+    "The annotated v1.98.9 tag object 4fb758c39ae5b208b974af14ba6bc896a250394c peels to the recorded commit.",
+    "The Android repository is an integration reference only; it is not included as a submodule."
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "modelVersion": "5.0.0",
+  "description": "Independent native TUN proof of concept for HarmonyOS/OpenHarmony.",
+  "dependencies": {},
+  "devDependencies": {
+    "@ohos/hypium": "1.0.18"
+  }
+}

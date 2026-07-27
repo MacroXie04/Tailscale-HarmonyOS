@@ -1,0 +1,1 @@
+# Release obfuscation is intentionally disabled for the P0 diagnostic milestone.
