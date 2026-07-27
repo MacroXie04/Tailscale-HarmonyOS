@@ -91,6 +91,7 @@ if [[ ${EXPERIMENTAL_STATUS} -eq 0 ]]; then
     -I"${OUT_DIR}" \
     "${PROBE_DIR}/loader.c" \
     -ldl \
+    -pthread \
     -o "${OUT_DIR}/ts_go_probe_loader" >> "${LOG_FILE}" 2>&1
   LOADER_STATUS=$?
   record "OHOS loader harness build exit status: ${LOADER_STATUS}"

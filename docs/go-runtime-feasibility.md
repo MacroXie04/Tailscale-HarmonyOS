@@ -110,6 +110,10 @@ exit status is `0`. That harness would:
 - resolve the version/start/ping/stop functions;
 - make 1,000 calls that allocate memory and request garbage collection;
 - run and stop a Go goroutine;
+- reject invalid descriptor operations and preserve their negative error;
+- pass a pipe read descriptor into Go, close the C original, and prove the Go
+  duplicate can still read a bounded IPv4-shaped frame;
+- invoke an exported Go function repeatedly from a C-created pthread;
 - call `dlclose`.
 
 It was not executed because no target was available.
@@ -122,8 +126,9 @@ It was not executed because no target was available.
 | Repeated calls | 1,000-call loader loop | No | Blocked |
 | Allocation and GC | `ts_probe_ping` | No | Blocked |
 | Goroutine startup/shutdown | `ts_probe_start` / `stop` | No | Blocked |
-| Native-thread interaction | cgo boundary is generated | No | Blocked |
-| Duplicate TUN fd | `ts_probe_set_tun_fd` | No real TUN | Blocked |
+| Native-thread interaction | pthread harness calls exported Go | No | Blocked |
+| Descriptor duplication | pipe harness proves duplicate ownership | No | Blocked |
+| Duplicate real TUN fd | `ts_probe_set_tun_fd` | No real TUN | Blocked |
 | Read TUN once | `ts_probe_read_tun_once` | No | Blocked |
 | Error propagation | negative errno contract | No | Blocked |
 | Clean stop | implemented in probe | No | Blocked |
