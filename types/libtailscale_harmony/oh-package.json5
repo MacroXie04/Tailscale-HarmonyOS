@@ -1,0 +1,6 @@
+{
+  "name": "libtailscale_harmony.so",
+  "version": "0.1.0",
+  "description": "ArkTS declarations for the native P0 TUN reader and explicit engine stub.",
+  "types": "./index.d.ts"
+}
