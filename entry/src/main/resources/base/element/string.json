@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "app_name",
+      "value": "Tailnet Client"
+    },
+    {
+      "name": "module_desc",
+      "value": "Native HarmonyOS VPN and TUN runtime proof of concept."
+    },
+    {
+      "name": "entry_ability_desc",
+      "value": "Tailnet Client diagnostics."
+    },
+    {
+      "name": "vpn_extension_desc",
+      "value": "Isolated test VPN extension."
+    }
+  ]
+}
