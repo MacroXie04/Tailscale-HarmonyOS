@@ -1,4 +1,11 @@
-import { NativeTunBridge, TunStats } from '../native/NativeTunBridge';
+import {
+  GoProbeStats,
+  GoRuntimeInfo,
+  NativeEngineMode,
+  NativeReaderMode,
+  NativeTunBridge,
+  TunStats
+} from '../native/NativeTunBridge';
 import { DiagnosticRedactor } from '../utils/Logger';
 import { VpnController } from '../vpn/VpnController';
 import { VpnState, VpnStateSnapshot } from '../vpn/VpnState';
@@ -24,6 +31,22 @@ struct Index {
   @State nativeErrno: number = 0;
   @State nativeError: string = '';
   @State nativeVersion: string = 'Unavailable';
+  @State engineMode: NativeEngineMode = 'Stub';
+  @State readerMode: NativeReaderMode = 'None';
+  @State goAvailable: boolean = false;
+  @State goLibraryLoaded: boolean = false;
+  @State goVersion: string = 'Unavailable';
+  @State goTargetOS: string = '';
+  @State goTargetArchitecture: string = '';
+  @State goRuntimeIndicator: string = '';
+  @State goBuildCommit: string = '';
+  @State goPatchManifestHash: string = '';
+  @State goAbiVersion: number = 0;
+  @State goCalls: number = 0;
+  @State goGoroutinesStarted: number = 0;
+  @State goGoroutinesStopped: number = 0;
+  @State goGcCycles: number = 0;
+  @State goLastErrorCode: number = 0;
   @State diagnosticsExpanded: boolean = false;
 
   aboutToAppear(): void {
@@ -50,15 +73,45 @@ struct Index {
     this.stopEnabled = this.controller.canStop();
 
     try {
-      const stats: TunStats = NativeTunBridge.getTunStats();
-      this.nativeRunning = stats.running;
-      this.packetsRead = stats.packetsRead;
-      this.bytesRead = stats.bytesRead;
-      this.ipv4Packets = stats.ipv4Packets;
-      this.ipv6Packets = stats.ipv6Packets;
-      this.malformedPackets = stats.malformedPackets;
-      this.nativeErrno = stats.lastErrno;
-      this.nativeError = DiagnosticRedactor.redact(stats.lastError);
+      const runtime: GoRuntimeInfo = NativeTunBridge.getGoRuntimeInfo();
+      this.engineMode = runtime.mode;
+      this.readerMode = runtime.readerMode;
+      this.goAvailable = runtime.available;
+      this.goLibraryLoaded = runtime.sharedLibraryLoaded;
+      this.goVersion = runtime.goVersion.length > 0 ? runtime.goVersion : 'Unavailable';
+      this.goTargetOS = runtime.targetOS;
+      this.goTargetArchitecture = runtime.targetArchitecture;
+      this.goRuntimeIndicator = runtime.runtimeIndicator;
+      this.goBuildCommit = runtime.buildCommit;
+      this.goPatchManifestHash = runtime.patchManifestHash;
+      this.goAbiVersion = runtime.abiVersion;
+
+      if (runtime.mode === 'GoProbe') {
+        const goStats: GoProbeStats = NativeTunBridge.getGoProbeStats();
+        this.nativeRunning = goStats.running;
+        this.packetsRead = goStats.packetsRead;
+        this.bytesRead = goStats.bytesRead;
+        this.ipv4Packets = goStats.ipv4Packets;
+        this.ipv6Packets = goStats.ipv6Packets;
+        this.malformedPackets = goStats.malformedPackets;
+        this.nativeErrno = goStats.lastErrorCode;
+        this.nativeError = DiagnosticRedactor.redact(goStats.lastError);
+        this.goCalls = goStats.calls;
+        this.goGoroutinesStarted = goStats.goroutinesStarted;
+        this.goGoroutinesStopped = goStats.goroutinesStopped;
+        this.goGcCycles = goStats.gcCycles;
+        this.goLastErrorCode = goStats.lastErrorCode;
+      } else {
+        const stats: TunStats = NativeTunBridge.getTunStats();
+        this.nativeRunning = stats.running;
+        this.packetsRead = stats.packetsRead;
+        this.bytesRead = stats.bytesRead;
+        this.ipv4Packets = stats.ipv4Packets;
+        this.ipv6Packets = stats.ipv6Packets;
+        this.malformedPackets = stats.malformedPackets;
+        this.nativeErrno = stats.lastErrno;
+        this.nativeError = DiagnosticRedactor.redact(stats.lastError);
+      }
       this.nativeVersion = NativeTunBridge.nativeVersion();
     } catch (error) {
       const nativeFailure: Error = error as Error;
@@ -102,6 +155,19 @@ struct Index {
 
   private formatCount(value: number): string {
     return value.toString();
+  }
+
+  private goProbeStatus(): string {
+    if (this.engineMode !== 'GoProbe') {
+      return 'GoProbe Blocked — Stub Build Selected';
+    }
+    if (!this.goAvailable || !this.goLibraryLoaded) {
+      return 'GoProbe Blocked';
+    }
+    if (this.nativeRunning && this.readerMode === 'GoProbeReader') {
+      return 'GoProbe Running';
+    }
+    return 'GoProbe Loaded — Build Only, Not Device Verified';
   }
 
   build() {
@@ -206,10 +272,12 @@ struct Index {
           }
           .width('100%')
           Row() {
-            Text('Native reader')
+            Text('Packet reader')
               .fontColor($r('app.color.secondary_text'))
             Blank()
-            Text(this.nativeRunning ? 'Active' : 'Stopped')
+            Text((this.readerMode === 'None' ?
+              (this.engineMode === 'GoProbe' ? 'GoProbeReader' : 'CppReader') :
+              this.readerMode) + (this.nativeRunning ? ' Active' : ' Stopped'))
               .fontWeight(FontWeight.Medium)
               .fontColor(this.nativeRunning ?
                 $r('app.color.success') : $r('app.color.primary_text'))
@@ -283,11 +351,43 @@ struct Index {
             Text('Native engine mode')
               .fontColor($r('app.color.secondary_text'))
             Blank()
-            Text('Stub')
+            Text(this.engineMode)
               .fontWeight(FontWeight.Bold)
               .fontColor($r('app.color.accent'))
           }
           .width('100%')
+          Text(this.goProbeStatus())
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.primary_text'))
+            .width('100%')
+          if (this.engineMode === 'GoProbe') {
+            Row() {
+              Text('Go runtime')
+                .fontColor($r('app.color.secondary_text'))
+              Blank()
+              Text(this.goVersion)
+                .fontColor($r('app.color.primary_text'))
+            }
+            .width('100%')
+            Row() {
+              Text('Calls / GC cycles')
+                .fontColor($r('app.color.secondary_text'))
+              Blank()
+              Text(this.goCalls.toString() + ' / ' + this.goGcCycles.toString())
+                .fontColor($r('app.color.primary_text'))
+            }
+            .width('100%')
+            Row() {
+              Text('Goroutines started / stopped')
+                .fontColor($r('app.color.secondary_text'))
+              Blank()
+              Text(this.goGoroutinesStarted.toString() + ' / ' +
+                this.goGoroutinesStopped.toString())
+                .fontColor($r('app.color.primary_text'))
+            }
+            .width('100%')
+          }
           Text('Tailscale Engine Not Integrated')
             .fontSize(14)
             .fontWeight(FontWeight.Medium)
@@ -366,6 +466,44 @@ struct Index {
               .fontColor($r('app.color.secondary_text'))
               .width('100%')
             Text('Native errno: ' + this.nativeErrno.toString())
+              .fontSize(13)
+              .fontColor($r('app.color.secondary_text'))
+              .width('100%')
+            Text('Engine / reader: ' + this.engineMode + ' / ' + this.readerMode)
+              .fontSize(13)
+              .fontColor($r('app.color.secondary_text'))
+              .width('100%')
+            Text('Go library loaded: ' + this.goLibraryLoaded.toString())
+              .fontSize(13)
+              .fontColor($r('app.color.secondary_text'))
+              .width('100%')
+            Text('Go target: ' + (this.goTargetOS.length > 0 ? this.goTargetOS : 'n/a') +
+              ' / ' + (this.goTargetArchitecture.length > 0 ?
+              this.goTargetArchitecture : 'n/a'))
+              .fontSize(13)
+              .fontColor($r('app.color.secondary_text'))
+              .width('100%')
+            Text('Go runtime indicator: ' +
+              (this.goRuntimeIndicator.length > 0 ? this.goRuntimeIndicator : 'n/a'))
+              .fontSize(13)
+              .fontColor($r('app.color.secondary_text'))
+              .width('100%')
+            Text('Go ABI: ' + this.goAbiVersion.toString() +
+              '; last error: ' + this.goLastErrorCode.toString())
+              .fontSize(13)
+              .fontColor($r('app.color.secondary_text'))
+              .width('100%')
+            Text('Go build commit: ' +
+              (this.goBuildCommit.length > 0 ? this.goBuildCommit : 'n/a'))
+              .fontSize(13)
+              .fontColor($r('app.color.secondary_text'))
+              .width('100%')
+            Text('Patch manifest: ' +
+              (this.goPatchManifestHash.length > 0 ? this.goPatchManifestHash : 'n/a'))
+              .fontSize(13)
+              .fontColor($r('app.color.secondary_text'))
+              .width('100%')
+            Text('Device verification: Build Only — Not Device Verified')
               .fontSize(13)
               .fontColor($r('app.color.secondary_text'))
               .width('100%')

@@ -1,7 +1,13 @@
 import { Want } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { vpnExtension, VpnExtensionAbility } from '@kit.NetworkKit';
-import { NativeTunBridge } from '../native/NativeTunBridge';
+import {
+  GoProbeStats,
+  GoRuntimeInfo,
+  NativeReaderMode,
+  NativeTunBridge,
+  TunStats
+} from '../native/NativeTunBridge';
 import { ErrorNormalizer } from '../utils/AppError';
 import { Logger } from '../utils/Logger';
 import { VpnConfigFactory } from './VpnConfigFactory';
@@ -11,23 +17,33 @@ export default class TailVpnExtensionAbility extends VpnExtensionAbility impleme
   private connection: vpnExtension.VpnConnection | undefined = undefined;
   private tunFd: number = -1;
   private cleanupPromise: Promise<void> | undefined = undefined;
+  private startupPromise: Promise<void> | undefined = undefined;
+  private startupGeneration: number = 0;
+  private stopRequested: boolean = false;
+  private readerMode: NativeReaderMode = 'CppReader';
+  private healthTimerId: number = -1;
 
   onCreate(want: Want): void {
     Logger.info('VpnExtensionAbility onCreate');
+    this.stopRequested = false;
+    this.cleanupPromise = undefined;
     VpnRuntime.registerStopDelegate(this);
     const current: VpnState = VpnRuntime.snapshot().state;
     if (current === VpnState.Idle || current === VpnState.RequestingAuthorization) {
       VpnRuntime.transition(VpnState.StartingExtension, 'VPN extension created by the system');
     }
-    this.createTunnel().catch((error: Error) => {
-      this.handleCreateFailure(error);
+    const generation: number = this.startupGeneration + 1;
+    this.startupGeneration = generation;
+    this.startupPromise = this.createTunnel(generation);
+    this.startupPromise.catch((error: Error) => {
+      if (!this.isStartupCancelled(generation)) {
+        this.handleCreateFailure(error);
+      }
     });
   }
 
   onDestroy(): void {
     Logger.info('VpnExtensionAbility onDestroy');
-    NativeTunBridge.stopTunReader();
-    VpnRuntime.setTunFd(-1);
     this.stopTunnel().then(() => {
       VpnRuntime.unregisterStopDelegate(this);
       if (VpnRuntime.snapshot().state === VpnState.Stopping) {
@@ -40,12 +56,14 @@ export default class TailVpnExtensionAbility extends VpnExtensionAbility impleme
   }
 
   async stopTunnel(): Promise<void> {
+    this.stopRequested = true;
+    this.startupGeneration += 1;
     if (this.cleanupPromise !== undefined) {
       await this.cleanupPromise;
       return;
     }
 
-    this.cleanupPromise = this.cleanup();
+    this.cleanupPromise = this.cleanupAfterStartup();
     try {
       await this.cleanupPromise;
     } catch (error) {
@@ -55,9 +73,16 @@ export default class TailVpnExtensionAbility extends VpnExtensionAbility impleme
     }
   }
 
-  private async createTunnel(): Promise<void> {
+  private async createTunnel(generation: number): Promise<void> {
     if (!NativeTunBridge.nativeSelfTest()) {
       throw new Error('Native TUN bridge self-test failed');
+    }
+
+    const runtime: GoRuntimeInfo = NativeTunBridge.getGoRuntimeInfo();
+    this.readerMode = runtime.mode === 'GoProbe' ? 'GoProbeReader' : 'CppReader';
+    if (this.readerMode === 'GoProbeReader' &&
+      (!runtime.available || !runtime.sharedLibraryLoaded)) {
+      throw new Error('GoProbe build is unavailable or failed its ABI preflight');
     }
 
     const state: VpnState = VpnRuntime.snapshot().state;
@@ -67,35 +92,73 @@ export default class TailVpnExtensionAbility extends VpnExtensionAbility impleme
       throw new Error('VPN extension started in invalid state ' + state);
     }
 
-    this.connection = vpnExtension.createVpnConnection(this.context);
+    const activeConnection: vpnExtension.VpnConnection =
+      vpnExtension.createVpnConnection(this.context);
+    this.connection = activeConnection;
     try {
-      this.tunFd = await this.connection.create(VpnConfigFactory.createP0Config());
+      this.tunFd = await activeConnection.create(VpnConfigFactory.createP0Config());
     } catch (error) {
       const createError: Error = error as Error;
       throw new Error(createError.message);
     }
+    if (this.isStartupCancelled(generation)) {
+      await this.rollbackCreatedTunnel(activeConnection);
+      throw new Error('VPN startup was cancelled');
+    }
     VpnRuntime.setTunFd(this.tunFd);
 
     try {
-      NativeTunBridge.startTunReader(this.tunFd);
+      if (this.readerMode === 'GoProbeReader') {
+        await NativeTunBridge.startGoProbe();
+        if (this.isStartupCancelled(generation)) {
+          await NativeTunBridge.stopGoProbe();
+          await this.rollbackCreatedTunnel(activeConnection);
+          throw new Error('VPN startup was cancelled');
+        }
+        NativeTunBridge.attachTunToGoProbe(this.tunFd);
+        await NativeTunBridge.runGoStressCycle(1000);
+      } else {
+        NativeTunBridge.startTunReader(this.tunFd);
+      }
+      if (this.isStartupCancelled(generation)) {
+        await this.stopSelectedReader();
+        await this.rollbackCreatedTunnel(activeConnection);
+        throw new Error('VPN startup was cancelled');
+      }
     } catch (error) {
-      await this.cleanup();
+      await this.stopSelectedReader();
+      await this.rollbackCreatedTunnel(activeConnection);
       const nativeError: Error = error as Error;
       throw new Error(nativeError.message);
     }
 
-    VpnRuntime.transition(VpnState.Running, 'Native TUN reader active; packets are counted and dropped');
+    const detail: string = this.readerMode === 'GoProbeReader' ?
+      'Go runtime probe reader active; packets are counted and dropped' :
+      'Native C++ TUN reader active; packets are counted and dropped';
+    VpnRuntime.transition(VpnState.Running, detail);
+    this.startHealthMonitor();
+  }
+
+  private async cleanupAfterStartup(): Promise<void> {
+    const pendingStartup: Promise<void> | undefined = this.startupPromise;
+    if (pendingStartup !== undefined) {
+      try {
+        await pendingStartup;
+      } catch (error) {
+        // Startup owns its rollback. Continue with idempotent cleanup.
+      }
+    }
+    await this.cleanup();
   }
 
   private async cleanup(): Promise<void> {
-    NativeTunBridge.stopTunReader();
-    VpnRuntime.setTunFd(-1);
+    this.stopHealthMonitor();
+    // A Go stop waits for cancellation, all goroutines, and fd release on a
+    // native worker. VpnConnection.destroy must never run before it resolves.
+    await this.stopSelectedReader();
 
     const activeConnection: vpnExtension.VpnConnection | undefined = this.connection;
     const hadTunnel: boolean = this.tunFd >= 0;
-    this.tunFd = -1;
-    this.connection = undefined;
-
     if (activeConnection !== undefined && hadTunnel) {
       try {
         await activeConnection.destroy();
@@ -104,16 +167,106 @@ export default class TailVpnExtensionAbility extends VpnExtensionAbility impleme
         throw new Error(destroyError.message);
       }
     }
+    if (this.connection === activeConnection) {
+      this.tunFd = -1;
+      this.connection = undefined;
+      VpnRuntime.setTunFd(-1);
+    }
+  }
+
+  private async stopSelectedReader(): Promise<void> {
+    if (this.readerMode === 'GoProbeReader') {
+      await NativeTunBridge.stopGoProbe();
+    } else {
+      NativeTunBridge.stopTunReader();
+    }
+  }
+
+  private async rollbackCreatedTunnel(
+    activeConnection: vpnExtension.VpnConnection
+  ): Promise<void> {
+    const ownsConnection: boolean = this.connection === activeConnection;
+    const hadTunnel: boolean = ownsConnection && this.tunFd >= 0;
+    if (hadTunnel) {
+      try {
+        await activeConnection.destroy();
+      } catch (error) {
+        const destroyError: Error = error as Error;
+        throw new Error(destroyError.message);
+      }
+    }
+    if (ownsConnection && this.connection === activeConnection) {
+      this.stopHealthMonitor();
+      this.connection = undefined;
+      this.tunFd = -1;
+      VpnRuntime.setTunFd(-1);
+    }
+  }
+
+  private isStartupCancelled(generation: number): boolean {
+    return this.stopRequested || generation !== this.startupGeneration;
+  }
+
+  private startHealthMonitor(): void {
+    this.stopHealthMonitor();
+    this.healthTimerId = setInterval(() => {
+      if (VpnRuntime.snapshot().state !== VpnState.Running) {
+        return;
+      }
+      try {
+        let failed: boolean = false;
+        let detail: string = '';
+        if (this.readerMode === 'GoProbeReader') {
+          const stats: GoProbeStats = NativeTunBridge.getGoProbeStats();
+          failed = !stats.running || stats.lastErrorCode !== 0;
+          detail = stats.lastError.length > 0 ?
+            stats.lastError : 'GoProbe TUN reader stopped unexpectedly';
+        } else {
+          const stats: TunStats = NativeTunBridge.getTunStats();
+          failed = !stats.running || stats.lastErrno !== 0;
+          detail = stats.lastError.length > 0 ?
+            stats.lastError : 'Native C++ TUN reader stopped unexpectedly';
+        }
+        if (failed) {
+          this.stopHealthMonitor();
+          const normalized = ErrorNormalizer.fromError(
+            new Error(detail), 'Monitor test tunnel');
+          VpnRuntime.transition(VpnState.Error, normalized.message);
+          this.stopTunnel().catch((error: Error) => {
+            const cleanup = ErrorNormalizer.fromError(
+              error, 'Clean up failed packet reader');
+            Logger.error(cleanup.message);
+          });
+        }
+      } catch (error) {
+        this.stopHealthMonitor();
+        const healthError: Error = error as Error;
+        const normalized = ErrorNormalizer.fromError(
+          healthError, 'Read native packet-reader health');
+        VpnRuntime.transition(VpnState.Error, normalized.message);
+        this.stopTunnel().catch((cleanupError: Error) => {
+          const cleanup = ErrorNormalizer.fromError(
+            cleanupError, 'Clean up unavailable packet reader');
+          Logger.error(cleanup.message);
+        });
+      }
+    }, 500);
+  }
+
+  private stopHealthMonitor(): void {
+    if (this.healthTimerId >= 0) {
+      clearInterval(this.healthTimerId);
+      this.healthTimerId = -1;
+    }
   }
 
   private handleCreateFailure(error: Error): void {
     const normalized = ErrorNormalizer.fromError(error, 'Create isolated test tunnel');
     Logger.error(normalized.message);
-    NativeTunBridge.stopTunReader();
     VpnRuntime.setTunFd(-1);
     VpnRuntime.transition(VpnState.Error, normalized.message);
 
-    this.cleanup().catch((cleanupError: BusinessError) => {
+    this.stopTunnel().catch((cleanupError: BusinessError) => {
       const cleanup = ErrorNormalizer.fromBusinessError(cleanupError, 'Clean up failed tunnel');
       Logger.error(cleanup.message);
     });

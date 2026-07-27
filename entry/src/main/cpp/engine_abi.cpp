@@ -5,7 +5,11 @@
 
 #include "engine_abi.h"
 
+#if defined(TS_HARMONY_ENGINE_MODE_GO_PROBE)
+#include "probe_abi.h"
+#else
 #include "tailscale_harmony.h"
+#endif
 
 #include <sstream>
 
@@ -13,6 +17,19 @@ namespace tailscale_harmony {
 
 std::string NativeVersion()
 {
+#if defined(TS_HARMONY_ENGINE_MODE_GO_PROBE)
+    const uint32_t version = ts_probe_abi_version();
+    const uint32_t major = (version >> 24U) & 0xFFU;
+    const uint32_t minor = (version >> 12U) & 0xFFFU;
+    const uint32_t patch = version & 0xFFFU;
+
+    std::ostringstream text;
+    const char *runtime_version = ts_probe_runtime_version();
+    text << "libts_go_probe/"
+         << (runtime_version == nullptr ? "unknown" : runtime_version)
+         << " (ABI " << major << '.' << minor << '.' << patch << "; GoProbe)";
+    return text.str();
+#else
     const uint32_t version = ts_abi_version();
     const uint32_t major = (version >> 24U) & 0xFFU;
     const uint32_t minor = (version >> 12U) & 0xFFFU;
@@ -22,16 +39,41 @@ std::string NativeVersion()
     text << ts_engine_build_version() << " (ABI " << major << '.' << minor << '.' << patch
          << "; " << ts_engine_mode() << ')';
     return text.str();
+#endif
 }
 
 std::string EngineMode()
 {
+#if defined(TS_HARMONY_ENGINE_MODE_GO_PROBE)
+    return "GoProbe";
+#else
     const char *mode = ts_engine_mode();
     return mode == nullptr ? "Unknown" : mode;
+#endif
 }
 
 bool NativeSelfTest() noexcept
 {
+#if defined(TS_HARMONY_ENGINE_MODE_GO_PROBE)
+    try {
+        if (ts_probe_abi_version() != TS_PROBE_ABI_VERSION_CURRENT) {
+            return false;
+        }
+        ts_probe_callbacks callbacks{};
+        callbacks.struct_size = sizeof(callbacks);
+        callbacks.abi_version = TS_PROBE_ABI_VERSION_CURRENT;
+        ts_probe *probe = nullptr;
+        if (ts_probe_create(&callbacks, &probe) != TS_PROBE_OK || probe == nullptr) {
+            (void)ts_probe_destroy(&probe);
+            return false;
+        }
+        const bool passed = ts_probe_destroy(&probe) == TS_PROBE_OK && probe == nullptr;
+        (void)ts_probe_destroy(&probe);
+        return passed;
+    } catch (...) {
+        return false;
+    }
+#else
     ts_engine *engine = nullptr;
     uint8_t *response = nullptr;
     size_t response_length = 0;
@@ -75,6 +117,7 @@ bool NativeSelfTest() noexcept
         (void)ts_engine_destroy(&engine);
         return false;
     }
+#endif
 }
 
 } // namespace tailscale_harmony
