@@ -1,145 +1,209 @@
 # Tailscale-HarmonyOS
 
-An independent, native HarmonyOS/OpenHarmony client foundation for bringing the
-Tailscale networking engine to the HarmonyOS Stage Model.
+An independent HarmonyOS/OpenHarmony port of the Tailscale userspace engine
+and the platform services needed by a native Stage Model VPN client.
 
 > This is an independent community project and is not affiliated with,
 > endorsed by, or sponsored by Tailscale Inc.
 
-The current milestone is the **P1 OHOS-native Go runtime integration gate**.
-The project can build an experimental Go 1.26.5 OHOS/ARM64 runtime probe,
-package it through a strict `GoProbe` build mode, and compile the pinned
-Tailscale dependency layers. It is **not a functional Tailscale client** and
-does not connect to a tailnet.
+## Validation status
 
-## Current status
+The P2–P6 implementation is present and passes the repository's host and API
+21 compile gates. It includes a real `ipnlocal.LocalBackend`, userspace
+WireGuard engine, LocalAPI bridge, generation-scoped notifications,
+HUKS-backed state, browser login orchestration, a descriptor-backed
+`tun.Device`, mandatory outer-socket protection, NetworkKit monitoring,
+router/DNS translation, and fail-closed Exit Node policy.
 
-| Area | Status | Evidence |
+It is **not yet an end-to-end validated Tailscale client**.
+
+The signed API 21 ARM64 emulator run proved that the diagnostic HAP launched,
+loaded the source-built Go runtime, reported
+`go1.26.5-ohos-p1` with `runtime.IsOpenharmony=true`, and began the target
+harness. The run then stopped at `RequestingAuthorization`: that emulator image
+does not provide the third-party system VPN authorization dialog/bundle and
+never delivered `TailVpnExtensionAbility.onCreate`. There is consequently no
+target evidence for VPN creation, a real TUN packet, protected Tailscale
+sockets, authentication, MagicDNS, peer traffic, or Exit Node traffic.
+
+Separately, the production-mode `Tailscale` HAP now assembles, is locally
+signed for validation, and passes `hap-sign-tool verify-app`, including
+code-sign verification for both native libraries. That is not production
+distribution signing. It remains packaging evidence only until the exact
+artifact is installed and exercised on target, and it does not extend the
+diagnostic runtime claim above.
+
+The follow-up production install/launch attempt was blocked because
+`hdc list targets` returned no target and an explicit emulator reconnect
+failed. The DevEco emulator could not be restored in that session. Do not
+claim that the signed production HAP was installed or launched.
+
+The production application path is mode-routed: `Tailscale` renders the
+production client page, while `TailVpnExtensionAbility.onCreate` constructs the
+production coordinator in HarmonyOS's separate VPN-extension process. A
+schema-1, same-bundle CommonEvent bridge carries bounded commands, snapshots,
+profile results, and browser-open handshakes between that process and
+`ProductionRuntime` in the UI process. `Stub` and `GoProbe` retain the
+historical isolated diagnostic path. This wiring is a build claim, not target
+proof; the IPC lifecycle and every VPN operation still require target
+validation.
+
+| Area | Status | Evidence or blocker |
 | --- | --- | --- |
-| Stage Model application | Build verified | Debug HAP assembled with installed API 21 SDK |
-| `VpnExtensionAbility` and safe `VpnConfig` | Build verified | ArkTS compiled against installed SDK declarations |
-| C++ TUN descriptor reader | Build verified | Native tests pass; ARM64 library cross-compiles |
-| Donor OHOS Go toolchain | Build verified | Pinned Go 1.24.5 donor reproduced from source |
-| Required-version OHOS Go toolchain | Build verified | Source-built compiler reports `go1.26.5-ohos-p1` and supports `openharmony/arm64` |
-| Go `c-shared` probe | Build verified | AArch64 OHOS ELF, musl dependency, TLSDESC, ABI exports, and hardening inspected |
-| GoProbe native/HAP integration | Build verified | Unsigned HAP contains the checksum-verified probe; no silent Stub fallback |
-| Go runtime on a target | Blocked | No connected device or compatible system image was available |
-| Tailscale compile audit | Build verified | Seven cumulative layers compile for strict `openharmony/arm64` |
-| Functional Tailscale engine | Not started | No `LocalBackend`, authentication, protected sockets, or tailnet connection |
+| OHOS Go toolchain and Tailscale engine shared library | Build verified | Offline host tests and strict `openharmony/arm64` build/ABI inspection pass |
+| Go shared-runtime load and identity | Device verified, narrow scope | Signed API 21 ARM64 diagnostic HAP loaded and emitted the runtime identity marker |
+| Real `LocalBackend`, wgengine, netstack, and LocalAPI | Build verified | Real-backend host lifecycle tests and API 21 compilation pass |
+| HUKS state store and production platform bridge | Build verified | Implementation and regression-test sources compile; target persistence is unverified |
+| Production ability/UI wiring | Build verified | Engine-mode routing, UI actions, runtime handoff, and extension composition compile |
+| Production `Tailscale` HAP packaging | Build verified | Locally signed HAP and both native libraries verify; distribution signing and install/runtime remain separate gates |
+| Production `Tailscale` HAP install/launch | Blocked | No local emulator target was available to `hdc`; reconnect failed |
+| HarmonyOS VPN authorization and extension `onCreate` | Blocked | Tested emulator image supplies neither the system authorization UI nor extension activation |
+| Real Harmony TUN and VPN lifecycle | Blocked | No TUN descriptor was issued; no lifecycle/resource pass marker exists |
+| Authentication, MagicDNS, peer traffic, and Exit Node | Blocked | Depend on the unavailable target VPN/TUN gate |
+| End-to-end tailnet operation | Blocked | No end-to-end claim is supported |
 
-A successful HAP build proves source and native-toolchain compatibility; it
-does not prove that the Go runtime loads, VPN authorization succeeds, a
-virtual interface delivers packets, signing entitlement is sufficient, or
-lifecycle behavior works on a target.
+The complete, row-by-row assessment is in
+[docs/porting-status.md](docs/porting-status.md).
 
-## What is implemented
+## Implemented production boundaries
 
-- Third-party VPN startup through the installed
-  `@kit.NetworkKit` API and a Stage Model VPN extension.
-- An explicit lifecycle:
-  `Idle → RequestingAuthorization → StartingExtension → CreatingTunnel →
-  Running → Stopping`, with an explicit `Error` state.
-- An isolated P0 configuration:
-  - virtual address `198.18.0.1/32`;
-  - route `198.18.0.0/15`;
-  - no default route;
-  - no DNS override;
-  - IPv4 enabled and IPv6 disabled;
-  - MTU 1280.
-- A C++ Node-API module that duplicates the VPN-owned TUN descriptor, polls it
-  on a native worker thread, exposes thread-safe counters, supports cancellable
-  shutdown, joins before teardown, and never sends packet payloads to ArkTS.
-- A stable opaque-handle C ABI and an explicitly unsupported native engine
-  stub.
-- Pinned donor and official Go sources, separately checksum-verified bootstrap
-  toolchains, 15 reviewable donor patches, and 8 reviewed Go 1.26.5
-  forward-port patches.
-- A source-built `go1.26.5-ohos-p1` toolchain and an OHOS ARM64 `c-shared`
-  probe with panic containment, cgo callbacks, goroutine/GC stress, bounded
-  buffers, runtime diagnostics, TUN polling, cancellation, and explicit
-  ownership.
-- Strict `Stub` and `GoProbe` builds. `GoProbe` requires an explicit artifact
-  and matching SHA-256; it never falls back to `Stub`.
-- A typed Node-API/ArkTS GoProbe surface and mutually exclusive
-  `CppReader`/`GoProbeReader` ownership.
-- A progressive compile probe against the unchanged pinned Tailscale source,
-  with concrete TUN, protected-socket, network-monitor, route, DNS, storage,
-  and platform-classification adapter boundaries.
-- Native ArkUI diagnostics with light/dark resources, accessible controls, and
-  no “connected to Tailscale” claim.
-- Diagnostic redaction and a fail-closed secure-storage boundary.
-- A pinned stable Tailscale core submodule and recorded Android integration
-  reference.
-- Host native tests, ArkTS unit-test sources, environment/build/probe scripts,
-  and a target test plan.
+- A source-built Go 1.26.5 OHOS/ARM64 toolchain and a pinned Tailscale
+  `v1.98.9` source tree with a reviewable OpenHarmony patch series.
+- A real Go backend built from `tsd.System`, `wgengine`,
+  `netstack`, `ipnlocal.LocalBackend`, and an in-process LocalAPI handler.
+- A stable C ABI 1.1 and asynchronous C++/Node-API bridge with opaque engine
+  generations, bounded buffers, explicit allocation ownership, and
+  generation-scoped callback delivery.
+- A typed ArkTS LocalAPI client and login controller for profile recovery,
+  interactive browser authentication, cancellation, disconnect, and logout.
+- A same-bundle cross-process application bridge with strict payload schemas,
+  request/host correlation, stale-event rejection, bounded timeouts, duplicate
+  command suppression, and latest-wins state coalescing.
+- A bounded notification queue that preserves authentication and error edges
+  while coalescing replaceable state snapshots.
+- A HUKS AES-256-GCM state store. The master key is non-exportable; blobs are
+  authenticated, versioned, app-private, and committed with `fsync` plus
+  same-directory rename.
+- A stable, detachable WireGuard-compatible TUN multiplexer. The engine owns
+  only a close-on-exec duplicate of the descriptor owned by
+  `VpnConnection`.
+- Mandatory `VpnConnection.protect` handling for initial control, DERP, STUN,
+  DNS-bootstrap, and WireGuard outer sockets before VPN routes become active.
+- Injected physical-network snapshots for the OHOS network monitor and base
+  DNS configuration, without Linux netlink or `/proc` fallbacks.
+- Validated schema-1 router and DNS callbacks, IPv4 route construction, and
+  controlled degradation where API 21 lacks split-DNS/hosts support.
+- A fail-closed Exit Node activation policy. A saved preference alone is not
+  shown as active routing.
 
-## What is not implemented
+Client mode does not advertise this device as an exit node or subnet router.
+Subnet-route advertisement is rejected. Application split tunneling and
+production IPv6 capture are not implemented.
 
-- Tailscale authentication, `LocalBackend`, LocalAPI, WireGuard, magicsock,
-  DERP, control-plane connectivity, or traffic forwarding.
-- Tailnet addresses, peer/device status, MagicDNS, exit nodes, subnet routes,
-  app split tunneling, or production IPv6.
-- A HUKS-backed state store, browser/deep-link authentication, network-change
-  monitoring, socket protection wiring, or active VPN reconfiguration.
-- Loading or exercising the Go runtime in a HarmonyOS/OpenHarmony process.
-- A full WireGuard-compatible Go `tun.Device`; P1 only counts and drops test
-  packets.
-- Simulator or real-device execution.
+## Security invariants
 
-Traffic sent into `198.18.0.0/15` is intentionally counted and dropped. Do not
-route normal Internet traffic through this proof of concept.
+The production path is designed to stop rather than weaken these invariants:
+
+1. Tailscale identity state is never written to Preferences, JSON, source, or
+   logs. A missing or unreadable HUKS key alongside encrypted state does not
+   silently create a replacement identity.
+2. Authentication URLs are validated before browser launch and their query
+   and fragment are redacted at native and ArkTS logging boundaries.
+3. TUN packet payloads remain below ArkTS and are never logged or persisted.
+4. Every engine-created outer socket must be protected before use. Protection
+   failure makes the platform unavailable and tears down forwarding.
+5. IPv6 capture is disabled. An IPv4 default route is rejected or torn down if
+   the physical network exposes IPv6, preventing an unacknowledged IPv6 leak.
+6. API 21 has no proven in-place VPN update. The production factory installs no
+   atomic replacement provider, so a live route-changing reconfiguration is
+   rejected fail closed; ordinary destroy/create is not presented as atomic.
+7. Stale engine generations, expired platform callbacks, invalid route/DNS
+   payloads, and incomplete cleanup never produce a `Running` or active Exit
+   Node claim.
+8. The UI process never owns the engine, TUN descriptor, secure store, or
+   LocalAPI. Cross-process messages are same-bundle scoped, bounded, decoded
+   into concrete models, and omit packet data, descriptors, and detailed
+   native errors.
+
+See [docs/security-model.md](docs/security-model.md) and
+[docs/release-security.md](docs/release-security.md).
 
 ## Architecture
 
-```text
-ArkUI screen and VpnController
-              │
-              ▼
-TailVpnExtensionAbility + VpnConnection
-              │ owns original TUN fd
-              ▼
-C++ Node-API + DataPathManager
-              │ selects exactly one reader before VPN start
-              ├── CppReader: owns dup(TUN fd)
-              │      └── poll-based native reader
-              └── GoProbeReader: transfers a second dup(TUN fd)
-                     └── versioned C ABI ──► Go probe
+The production graph is selected only when the packaged native engine reports
+`Tailscale` mode. HarmonyOS runs the UI and VPN extension in separate
+processes:
 
-Future only: versioned C ABI ──► adapted Tailscale engine
+```mermaid
+flowchart TB
+  subgraph UIProcess["UI process"]
+    Entry["EntryAbility"]
+    Index["Index"]
+    UI["ProductionClientPage"]
+    Runtime["ProductionRuntime + IPC client"]
+    Entry --> Runtime
+    Entry --> Index
+    Index -->|"Tailscale"| UI
+    UI <--> Runtime
+  end
+
+  IPC["Bundle-targeted CommonEvent<br/>command / state / auth"]
+
+  subgraph ExtensionProcess["VPN extension process"]
+    Ability["TailVpnExtensionAbility"]
+    Host["Production IPC host"]
+    Factory["HarmonyProductionFactory"]
+    Coordinator["TailscaleApplicationCoordinator"]
+    Platform["HUKS + VpnConnection + NetworkKit"]
+    Bridge["ArkTS / Node-API / C ABI 1.1"]
+    Go["Go LocalBackend + wgengine + netstack"]
+    LocalAPI["Typed LocalAPI + notifications"]
+    TUN["Detachable fd-backed tun.Device"]
+    Ability --> Host
+    Ability --> Factory
+    Host <--> Coordinator
+    Factory --> Coordinator
+    Coordinator <--> Platform
+    Coordinator <--> LocalAPI
+    Coordinator <--> Bridge
+    Bridge <--> Go
+    Go <--> TUN
+    TUN <--> Platform
+  end
+
+  Runtime -->|"commands / browser results"| IPC
+  IPC -->|"state / profile results / browser request"| Runtime
+  IPC <--> Host
+  Runtime -. "NetworkKit start / stop" .-> Ability
 ```
 
-The VPN layer owns the descriptor returned by `VpnConnection.create`. Native
-code owns only a close-on-exec duplicate. In GoProbe mode, the bridge transfers
-one duplicate to Go only after the probe accepts it; Go cancels, joins, and
-closes that descriptor before `VpnConnection.destroy`. C++ and Go cannot read
-the same queue concurrently. The Go shared runtime has `NODELETE` and is
-treated as process-lifetime even though its active probe state is stoppable.
-See [architecture](docs/architecture.md) and
-[VPN lifecycle](docs/vpn-lifecycle.md).
+The diagnostic entry path remains for `Stub` and `GoProbe`:
+
+```text
+Index.ets → P2DiagnosticPage → VpnController
+TailVpnExtensionAbility (Stub/GoProbe mode)
+          → isolated 198.18.0.0/15 P0 tunnel
+          → C++ reader or GoProbe reader (count and drop)
+```
+
+That diagnostic path is useful for the Go/TUN runtime gate but is not a
+tailnet client. Detailed component and ownership diagrams are in
+[docs/architecture.md](docs/architecture.md) and
+[docs/vpn-lifecycle.md](docs/vpn-lifecycle.md).
 
 ## Prerequisites
 
-The validated workstation had:
+The validated build workstation used:
 
-- macOS arm64;
-- DevEco Studio 6.0.1, build `DS-243.24978.46.36.601260`;
-- HarmonyOS/OpenHarmony SDK API 21, version `6.0.1.112` (Release);
-- Hvigor `6.21.2`;
-- bundled Node.js `18.20.1`;
-- OHPM `6.0.1`;
-- OHOS/BiSheng Clang `15.0.4`;
-- CMake and Ninja from the SDK;
-- Java 11;
-- official Go `1.22.6` Darwin/ARM64 bootstrap for the donor;
-- official Go `1.24.6` Darwin/ARM64 bootstrap for Go 1.26.5;
-- CMake 3.20 or newer for host native tests;
-- Git with submodule support; and
-- `curl`, `tar`, `jq`, `shasum`, and the SDK LLVM inspection tools.
+- macOS ARM64;
+- DevEco Studio 6.0.1 with HarmonyOS/OpenHarmony API 21;
+- Hvigor 6.21.2 and the bundled Node.js/JDK;
+- OHOS/BiSheng Clang 15.0.4;
+- CMake, Ninja, Git, `jq`, `shasum`, and the SDK LLVM tools; and
+- the source-built `go1.26.5-ohos-p1` toolchain.
 
-API 21 is the highest stable installed SDK that exposes the required
-third-party VPN declarations in this environment. Other installations can be
-selected with `DEVECO_STUDIO_HOME`, `DEVECO_SDK_HOME`, `HVIGORW`, and
-`NODE_HOME`.
+Other installations can be selected with `DEVECO_STUDIO_HOME`,
+`DEVECO_SDK_HOME`, `HVIGORW`, `NODE_HOME`, and `OHOS_NDK_HOME`.
 
 Run the non-mutating environment report first:
 
@@ -147,226 +211,118 @@ Run the non-mutating environment report first:
 ./scripts/check-environment.sh
 ```
 
-## Initialize the upstream source
-
-For a normal clone:
+## Initialize pinned sources
 
 ```sh
 git submodule update --init --recursive third_party/tailscale
 ./scripts/bootstrap-upstream.sh --verify
 ```
 
-The expected pin is Tailscale `v1.98.9` at
-`6c167d40fa37aeb51afa7ff336730670ea4762bf`. The bootstrap script reads
-`UPSTREAM.lock.json` and refuses a different revision. It does not track
-upstream `main`.
+The Tailscale source is pinned to `v1.98.9` at
+`6c167d40fa37aeb51afa7ff336730670ea4762bf`. Build scripts reject a
+different submodule revision and do not edit the pinned checkout.
 
-## DevEco Studio setup
+## Build and host verification
 
-1. Open this repository as a DevEco Studio project.
-2. Confirm the `default` product resolves HarmonyOS API 21.
-3. Let OHPM install only the pinned packages from the lockfiles, or run the
-   bundled OHPM explicitly:
-
-   ```sh
-   /Applications/DevEco-Studio.app/Contents/tools/ohpm/bin/ohpm install --all
-   ```
-
-4. Create a local signing configuration appropriate to the target and
-   developer account. Do not commit certificates, passwords, or
-   `signing-config.json5`.
-5. Select the `entry` module and an authorized HarmonyOS phone, tablet, 2-in-1,
-   or supported system image.
-
-The repository intentionally contains no signing identity. Third-party VPN
-availability, user authorization, application signing, device policy, and any
-required distribution entitlement depend on the target OS build and developer
-account. A compile cannot grant them.
-
-## Command-line build and verification
-
-Build and verify the exact source-built target compiler:
+Build or verify the source-built target Go toolchain:
 
 ```sh
 ./scripts/build-ohos-go-toolchain.sh --target
 ./scripts/build-ohos-go-toolchain.sh --verify
 ```
 
-Build and inspect the real OHOS Go runtime probe:
+Run the real-backend host tests, then build the OHOS ARM64 engine:
 
 ```sh
-./scripts/build-go-runtime-probe.sh
-./scripts/inspect-go-shared-library.sh
+./scripts/build-tailscale-engine.sh --mode host
+./scripts/build-tailscale-engine.sh --mode openharmony
 ```
 
-Build the default Stub HAP:
+The target build produces `libts_tailscale.so`, its generated header,
+`SHA256SUMS`, and build metadata under `build/tailscale-engine/` unless an
+alternate output path is selected.
+
+Package a specific engine artifact only with its independently calculated
+SHA-256:
 
 ```sh
+TS_HARMONY_ENGINE_MODE=Tailscale \
+TS_HARMONY_TAILSCALE_LIBRARY=/absolute/path/to/libts_tailscale.so \
+TS_HARMONY_TAILSCALE_LIBRARY_SHA256=<64-hex-sha256> \
 ./scripts/build-harmony.sh
 ```
 
-Package the checksum-verified probe in an explicit GoProbe HAP:
+The wrapper stages a content-addressed copy, verifies the final HAP and
+dependency graph, and resets its ignored build request to `Stub` on exit. It
+never falls back silently from `Tailscale` mode.
 
-```sh
-./scripts/package-go-runtime-probe.sh
-```
-
-The build wrapper keeps the tracked native-build profile at its safe `Stub`
-default. A verified probe is first copied to an ignored, checksum-addressed
-path under `build/cmake/artifacts/`; the requested mode, staged path, and
-SHA-256 then go into `build/cmake/native-engine-request.cmake`. CMake watches
-that file so a reused Hvigor/Ninja tree reconfigures when modes change, and a
-build-time check hashes the staged input again before linkage. The request is
-honored only during a wrapper-controlled build. An exit trap resets it to
-`Stub`, checks that Hvigor did not change tracked profiles, scans for signing
-passwords, and releases the build lock even on failure.
-
-Before each assembly, the wrapper removes prior generated probe copies and
-HAPs. It then verifies that the final archive and bridge match the selected
-mode, that the bridge has no local `RPATH`/`RUNPATH`, and that it contains no
-repository path. Thus a no-op Stub build cannot retain an older GoProbe.
-Consequently, the request file normally says `Stub` after packaging; inspect
-the produced HAP and packaging output, not that reset file, to identify the
-artifact that was built.
-
-Run repository checks and host native tests:
+Run repository/native checks and compile the ArkTS test bundle:
 
 ```sh
 ./scripts/verify-repository.sh
-```
-
-Compile the ArkTS unit-test bundle:
-
-```sh
 ./scripts/test-arkts.sh --compile
 ```
 
-This compile-only command does not execute assertions. Actual local execution
-uses `./scripts/test-arkts.sh --run` and DevEco's GUI Previewer. In the Codex
-sandbox, Previewer exited during GLFW initialization because WindowServer
-access was denied; the bundled runner then waited indefinitely. Run the
-execution command from DevEco Studio or an interactive desktop Terminal.
+`--compile` checks the test sources but does not execute their assertions.
+Runtime tests require a supported interactive DevEco/target environment.
 
-Run the strict Tailscale target compile audit:
+## Target validation
 
-```sh
-./scripts/audit-tailscale-go-portability.sh \
-  --mode openharmony \
-  --go .cache/toolchains/work/go1.26.5-ohos-p1/bin/go
-```
+A successful build or signed-HAP preflight is not VPN evidence. Target
+acceptance must record, in order:
 
-The audit never edits the Tailscale submodule and never falls back to a host or
-Linux target. A successful compile is not a working Tailscale engine.
+1. exact target API/ABI and signed artifact identity;
+2. extension authorization approval and denial behavior;
+3. actual `VpnExtensionAbility.onCreate` delivery;
+4. TUN create, duplicate ownership, packet I/O, cancellation, and teardown;
+5. HUKS persistence and recovery behavior;
+6. protection of every initial and rebound outer socket;
+7. login, restart/profile recovery, peer traffic, DNS, and network changes;
+8. IPv6 leak and route-replacement fail-closed cases; and
+9. Exit Node public-egress evidence and repeated lifecycle resource stability.
 
-Build logs and probe artifacts are written under `build/`, which is ignored by
-Git. Toolchain worktrees are written under `.cache/toolchains/`, which is also
-ignored. See [the toolchain guide](docs/ohos-go-toolchain.md) and
-[patch audit](docs/ohos-go-patch-audit.md) before distributing any generated
-artifact.
+The present emulator fails at steps 2–3. Do not treat
+`P2_RUNTIME_IDENTITY_PASS` or `P2_HARNESS_BEGIN` as proof of any later step.
+See [docs/end-to-end-validation.md](docs/end-to-end-validation.md).
 
-## Device test
+## Documentation
 
-Target testing must use an isolated address only:
+- Engine and bridge:
+  [engine](docs/tailscale-engine.md),
+  [LocalAPI contract](docs/localapi-contract.md), and
+  [notification contract](docs/notification-contract.md).
+- Identity and login:
+  [HUKS state store](docs/huks-state-store.md) and
+  [authentication flow](docs/authentication-flow.md).
+- VPN platform:
+  [TUN device](docs/harmony-tun-device.md),
+  [VPN lifecycle](docs/vpn-lifecycle.md),
+  [reconfiguration](docs/vpn-reconfiguration.md), and
+  [socket protection](docs/socket-protection.md).
+- Network behavior:
+  [network monitor](docs/network-monitor.md),
+  [DNS and MagicDNS](docs/dns-and-magicdns.md), and
+  [Exit Node policy](docs/exit-node.md).
+- Validation and release:
+  [end-to-end validation](docs/end-to-end-validation.md),
+  [release security](docs/release-security.md), and
+  [porting status](docs/porting-status.md).
+- P1 provenance is retained in
+  [the Go toolchain guide](docs/ohos-go-toolchain.md),
+  [patch audit](docs/ohos-go-patch-audit.md), and
+  [runtime validation plan](docs/go-runtime-device-validation.md).
 
-1. Connect a compatible API 21 ARM64 target and confirm it appears in
-   `hdc list targets`.
-2. Build a locally signed `GoProbe` HAP and record its SHA-256. Do not commit
-   credentials or signing paths.
-3. Install and launch the exact HAP.
-4. Confirm the UI reports the suffixed Go version, `openharmony`, ARM64, ABI
-   version, build commit, patch hash, and loaded state.
-5. Run 10,000 ABI calls, 1,000 goroutine start/stop operations, and 100 forced
-   GC cycles.
-6. Accept the system VPN authorization prompt.
-7. Confirm the UI reports **Test Tunnel Running** and **GoProbeReader**.
-8. Generate traffic only toward a non-existent host inside the benchmark
-   route, such as `198.18.0.2`.
-9. Confirm Go packet/byte counters rise; ordinary Internet routing must remain
-   unchanged.
-10. Tap **Disconnect** and confirm the Go reader stops, joins, and releases its
-    duplicate before VPN destruction.
-11. Repeat at least 25 VPN cycles while checking file descriptors, native
-    threads, goroutines, native memory, and Go heap.
+## Signing, licensing, and branding
 
-Target discovery currently fails closed because no provisioned target is
-connected:
-
-```sh
-./scripts/test-go-runtime-device.sh --discover
-```
-
-When a compatible target and signed GoProbe HAP are available, run the strict
-preflight and automated target suite:
-
-```sh
-OHOS_GO_PROBE_HAP=/absolute/path/to/signed-goprobe.hap \
-  ./scripts/test-go-runtime-device.sh --preflight
-OHOS_GO_PROBE_HAP=/absolute/path/to/signed-goprobe.hap \
-  ./scripts/test-go-runtime-device.sh --run
-```
-
-The runner performs the required 10,000-call runtime workload, 25 VPN
-create/destroy cycles, real isolated-route TUN read, five background/foreground
-transitions, resource sampling, and one force-stop/relaunch. Follow
-[the Go runtime device validation plan](docs/go-runtime-device-validation.md).
-
-The original P0 C++ reader can still be tested separately:
-
-1. Install a locally signed Stub debug HAP.
-2. Open **Tailnet Client** and tap **Start Test Tunnel**.
-3. Accept the system VPN authorization prompt.
-4. Confirm the UI reports **Test Tunnel Running** and **Native reader Active**.
-5. Generate traffic only toward a non-existent host inside the benchmark
-   route, such as `198.18.0.2`.
-6. Confirm packet/byte counters rise; ordinary Internet routing must remain
-   unchanged.
-7. Tap **Disconnect** and confirm the reader stops and descriptor reports
-   released.
-8. Repeat while checking process file-descriptor and thread counts.
-
-Do not interpret a ping timeout as failure: the P0 worker deliberately drops
-the packet. The evidence is the counter increase followed by deterministic
-cleanup. Full cases and required recordings are in the
-[device test plan](docs/device-test-plan.md).
-
-## Security warning
-
-This code is not ready to handle production Tailscale identity material. P1
-stores no keys. `UnavailableSecureStore` rejects every operation until a
-reviewed HUKS-backed implementation is supplied. Never put auth keys, node
-private keys, authentication URLs, or control-plane tokens in source,
-Preferences, JSON, build scripts, screenshots, or logs.
-
-Before enabling a real engine, socket protection must be verified for every
-outer control, DERP, STUN, DNS-bootstrap, and WireGuard transport socket.
-Failure to protect any such socket must fail closed to avoid VPN recursion.
-See the [security model](docs/security-model.md).
-
-## Licensing and branding
+The repository intentionally contains no signing identity. Create local
+signing configuration appropriate to the target and developer account; never
+commit certificates, profiles, passwords, signing paths, or captured identity
+metadata.
 
 New project code is distributed under the BSD 3-Clause license. The pinned
 Tailscale source remains under its upstream license and copyright. See
-[LICENSE](LICENSE), [third-party notices](THIRD_PARTY_NOTICES.md), and the
-license within `third_party/tailscale`.
+[LICENSE](LICENSE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and the
+license inside `third_party/tailscale`.
 
-The project uses its own text label and generic icon. It does not use Tailscale
+The project uses its own name and generic artwork. It does not use Tailscale
 logos or claim official status.
-
-## Roadmap
-
-1. Load and exercise the source-built Go probe on a supported API 21 target;
-   prove cgo, callbacks, ARM64 TLS, repeated goroutine/GC operation, duplicated
-   TUN access, deterministic shutdown, and stable resource counts.
-2. Implement the smallest protected-socket, TUN, network-monitor, router, DNS,
-   state-store, and platform-classification adapters identified by the compile
-   audit.
-3. Integrate the smallest Tailscale `LocalBackend`/LocalAPI slice behind the
-   existing ABI, including mandatory socket protection.
-4. Add HUKS-backed storage and browser/deep-link authentication.
-5. Map backend router/DNS updates into controlled VPN rebuilds, then add
-   network-change recovery.
-6. Only after device evidence, add production IPv6, peer state, exit nodes,
-   subnet routes, and application split-tunnel policy.
-
-The detailed status matrix is maintained in
-[docs/porting-status.md](docs/porting-status.md).
