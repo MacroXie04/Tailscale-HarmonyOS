@@ -6,6 +6,7 @@ import localApiClientTest from './LocalApiClient.test';
 import loginControllerTest from './LoginController.test';
 import secureStoreTest from './SecureStore.test';
 import stateTest from './VpnState.test';
+import vpnSessionCoordinatorTest from './VpnSessionCoordinator.test';
 import utilityTest from './VpnUtility.test';
 
 export default function testsuite(): void {
@@ -16,6 +17,7 @@ export default function testsuite(): void {
   secureStoreTest();
   structuredErrorTest();
   stateTest();
+  vpnSessionCoordinatorTest();
   utilityTest();
   controllerTest();
 }
