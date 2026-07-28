@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "upstream": {
+    "tag": "v1.98.9",
+    "commit": "6c167d40fa37aeb51afa7ff336730670ea4762bf"
+  },
+  "patchedTree": "7e4e1811eb4e25fa2f67574162d52d44101874f4",
+  "patches": [
+    {
+      "file": "0001-openharmony-platform.patch",
+      "sha256": "f55da2e294a6ced06e793f329db364f52b951d6a85d307dc22d10b2cbbc13bbd"
+    },
+    {
+      "file": "0002-openharmony-mobile-datapath.patch",
+      "sha256": "3a3fed33d1dd00ad82219e220d79556bd0fd919ab408558b601622b98f44055c"
+    }
+  ],
+  "requiredBuildTags": [
+    "ts_omit_dbus",
+    "ts_omit_gro",
+    "ts_omit_iptables",
+    "ts_omit_linkspeed",
+    "ts_omit_linuxdnsfight",
+    "ts_omit_listenrawdisco",
+    "ts_omit_networkmanager",
+    "ts_omit_osrouter",
+    "ts_omit_resolved",
+    "ts_omit_sdnotify",
+    "ts_omit_syspolicy",
+    "ts_omit_tundevstats"
+  ]
+}

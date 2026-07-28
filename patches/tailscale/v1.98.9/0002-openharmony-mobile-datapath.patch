@@ -1,0 +1,159 @@
+diff --git a/net/tstun/wrap.go b/net/tstun/wrap.go
+index cd75aff..4ca5f92 100644
+--- a/net/tstun/wrap.go
++++ b/net/tstun/wrap.go
+@@ -39,6 +39,7 @@ import (
+ 	"tailscale.com/util/clientmetric"
+ 	"tailscale.com/util/eventbus"
+ 	"tailscale.com/util/usermetric"
++	"tailscale.com/version"
+ 	"tailscale.com/wgengine/filter"
+ 	"tailscale.com/wgengine/netstack/gro"
+ 	"tailscale.com/wgengine/wgcfg"
+@@ -1519,7 +1520,7 @@ func (t *Wrapper) InjectOutboundPacketBuffer(pkt *netstack_PacketBuffer) error {
+ }
+ 
+ func (t *Wrapper) BatchSize() int {
+-	if runtime.GOOS == "linux" {
++	if runtime.GOOS == "linux" && !version.IsOpenHarmony() {
+ 		// Always setup Linux to handle vectors, even in the very rare case that
+ 		// the underlying t.tdev returns 1. gVisor GSO is always enabled for
+ 		// Linux, and we cannot make a determination on gVisor usage at
+diff --git a/wgengine/magicsock/magicsock.go b/wgengine/magicsock/magicsock.go
+index ce4e511..28e8ea2 100644
+--- a/wgengine/magicsock/magicsock.go
++++ b/wgengine/magicsock/magicsock.go
+@@ -68,6 +68,7 @@ import (
+ 	"tailscale.com/util/set"
+ 	"tailscale.com/util/testenv"
+ 	"tailscale.com/util/usermetric"
++	"tailscale.com/version"
+ 	"tailscale.com/wgengine/filter"
+ 	"tailscale.com/wgengine/router"
+ 	"tailscale.com/wgengine/wgint"
+@@ -2764,7 +2765,7 @@ func debugRingBufferSize(numPeers int) int {
+ 		return defaultVal
+ 	}
+ 	var maxRingBufferSize int
+-	if runtime.GOOS == "ios" || runtime.GOOS == "android" {
++	if version.IsMobile() {
+ 		maxRingBufferSize = 1 << 20
+ 		// But as of 2024-03-20, we now just disable the ring buffer entirely
+ 		// on mobile as it hadn't proven useful enough to justify even 1 MB.
+@@ -3162,12 +3163,11 @@ func (c *Conn) upsertPeerLocked(n tailcfg.NodeView, flags debugFlags, entriesPer
+ 		heartbeatDisabled: flags.heartbeatDisabled,
+ 		isWireguardOnly:   n.IsWireGuardOnly(),
+ 	}
+-	switch runtime.GOOS {
+-	case "ios", "android":
++	if version.IsMobile() {
+ 		// Omit, to save memory. Prior to 2024-03-20 we used to limit it to
+ 		// ~1MB on mobile but we never used the data so the memory was just
+ 		// wasted.
+-	default:
++	} else {
+ 		ep.debugUpdates = ringlog.New[EndpointChange](entriesPerBuffer)
+ 	}
+ 	if n.Addresses().Len() > 0 {
+@@ -3356,12 +3356,10 @@ type connBind struct {
+ // See https://pkg.go.dev/golang.zx2c4.com/wireguard/conn#Bind.BatchSize
+ func (c *connBind) BatchSize() int {
+ 	// TODO(raggi): determine by properties rather than hardcoding platform behavior
+-	switch runtime.GOOS {
+-	case "linux":
++	if runtime.GOOS == "linux" && !version.IsOpenHarmony() {
+ 		return conn.IdealBatchSize
+-	default:
+-		return 1
+ 	}
++	return 1
+ }
+ 
+ // Open is called by WireGuard to create a UDP binding.
+diff --git a/wgengine/magicsock/peermtu.go b/wgengine/magicsock/peermtu.go
+index 6f3df50..31ffbfd 100644
+--- a/wgengine/magicsock/peermtu.go
++++ b/wgengine/magicsock/peermtu.go
+@@ -1,7 +1,7 @@
+ // Copyright (c) Tailscale Inc & contributors
+ // SPDX-License-Identifier: BSD-3-Clause
+ 
+-//go:build (darwin && !ios) || (linux && !android)
++//go:build (darwin && !ios) || (linux && !android && !openharmony)
+ 
+ package magicsock
+ 
+diff --git a/wgengine/magicsock/peermtu_linux.go b/wgengine/magicsock/peermtu_linux.go
+index 5a6b5a6..7fd2d68 100644
+--- a/wgengine/magicsock/peermtu_linux.go
++++ b/wgengine/magicsock/peermtu_linux.go
+@@ -1,7 +1,7 @@
+ // Copyright (c) Tailscale Inc & contributors
+ // SPDX-License-Identifier: BSD-3-Clause
+ 
+-//go:build linux && !android
++//go:build linux && !android && !openharmony
+ 
+ package magicsock
+ 
+diff --git a/wgengine/magicsock/peermtu_stubs.go b/wgengine/magicsock/peermtu_stubs.go
+index a7fc5c9..0fd3b8b 100644
+--- a/wgengine/magicsock/peermtu_stubs.go
++++ b/wgengine/magicsock/peermtu_stubs.go
+@@ -1,7 +1,7 @@
+ // Copyright (c) Tailscale Inc & contributors
+ // SPDX-License-Identifier: BSD-3-Clause
+ 
+-//go:build (!linux && !darwin) || android || ios
++//go:build (!linux && !darwin) || android || ios || openharmony
+ 
+ package magicsock
+ 
+diff --git a/wgengine/magicsock/peermtu_unix.go b/wgengine/magicsock/peermtu_unix.go
+index 7c394e9..20b2018 100644
+--- a/wgengine/magicsock/peermtu_unix.go
++++ b/wgengine/magicsock/peermtu_unix.go
+@@ -1,7 +1,7 @@
+ // Copyright (c) Tailscale Inc & contributors
+ // SPDX-License-Identifier: BSD-3-Clause
+ 
+-//go:build (darwin && !ios) || (linux && !android)
++//go:build (darwin && !ios) || (linux && !android && !openharmony)
+ 
+ package magicsock
+ 
+diff --git a/wgengine/netstack/netstack.go b/wgengine/netstack/netstack.go
+index abc43b2..f99b8e4 100644
+--- a/wgengine/netstack/netstack.go
++++ b/wgengine/netstack/netstack.go
+@@ -382,7 +382,7 @@ func Create(logf logger.Logf, tundev *tstun.Wrapper, e wgengine.Engine, mc *magi
+ 	}
+ 	supportedGSOKind := stack.GSONotSupported
+ 	supportedGROKind := groNotSupported
+-	if runtime.GOOS == "linux" && buildfeatures.HasGRO {
++	if runtime.GOOS == "linux" && !version.IsOpenHarmony() && buildfeatures.HasGRO {
+ 		// TODO(jwhited): add Windows support https://github.com/tailscale/corp/issues/21874
+ 		supportedGROKind = tcpGROSupported
+ 		supportedGSOKind = stack.HostGSOSupported
+diff --git a/wgengine/userspace.go b/wgengine/userspace.go
+index 23edf30..db2b4b2 100644
+--- a/wgengine/userspace.go
++++ b/wgengine/userspace.go
+@@ -413,7 +413,7 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error)
+ 	conf.Dialer.SetTUNName(tunName)
+ 	conf.Dialer.SetNetMon(e.netMon)
+ 	conf.Dialer.SetBus(e.eventBus)
+-	e.dns = dns.NewManager(logf, conf.DNS, e.health, conf.Dialer, fwdDNSLinkSelector{e, tunName}, conf.ControlKnobs, runtime.GOOS, e.eventBus)
++	e.dns = dns.NewManager(logf, conf.DNS, e.health, conf.Dialer, fwdDNSLinkSelector{e, tunName}, conf.ControlKnobs, version.OS(), e.eventBus)
+ 
+ 	// TODO: there's probably a better place for this
+ 	sockstats.SetNetMon(e.netMon)
+@@ -1249,7 +1249,7 @@ func (e *userspaceEngine) linkChange(delta *netmon.ChangeDelta) {
+ 	//
+ 	// TODO: On Android, Darwin-tailscaled, and openbsd, why do we need this?
+ 	if delta.RebindLikelyRequired && up {
+-		switch runtime.GOOS {
++		switch version.OS() {
+ 		case "linux", "android", "ios", "darwin", "openbsd":
+ 			e.wgLock.Lock()
+ 			dnsCfg := e.lastDNSConfig

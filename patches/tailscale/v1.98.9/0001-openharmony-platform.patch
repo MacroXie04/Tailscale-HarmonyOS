@@ -1,0 +1,301 @@
+diff --git a/net/netkernelconf/netkernelconf_default.go b/net/netkernelconf/netkernelconf_default.go
+index 8e3f206..ff93d34 100644
+--- a/net/netkernelconf/netkernelconf_default.go
++++ b/net/netkernelconf/netkernelconf_default.go
+@@ -1,7 +1,7 @@
+ // Copyright (c) Tailscale Inc & contributors
+ // SPDX-License-Identifier: BSD-3-Clause
+ 
+-//go:build !linux || android
++//go:build !linux || android || openharmony
+ 
+ package netkernelconf
+ 
+diff --git a/net/netkernelconf/netkernelconf_linux.go b/net/netkernelconf/netkernelconf_linux.go
+index b8c165a..8ffe298 100644
+--- a/net/netkernelconf/netkernelconf_linux.go
++++ b/net/netkernelconf/netkernelconf_linux.go
+@@ -1,7 +1,7 @@
+ // Copyright (c) Tailscale Inc & contributors
+ // SPDX-License-Identifier: BSD-3-Clause
+ 
+-//go:build linux && !android
++//go:build linux && !android && !openharmony
+ 
+ package netkernelconf
+ 
+diff --git a/net/netmon/interfaces_linux.go b/net/netmon/interfaces_linux.go
+index 64cb0b9..3adb8cf 100644
+--- a/net/netmon/interfaces_linux.go
++++ b/net/netmon/interfaces_linux.go
+@@ -1,7 +1,7 @@
+ // Copyright (c) Tailscale Inc & contributors
+ // SPDX-License-Identifier: BSD-3-Clause
+ 
+-//go:build !android
++//go:build !android && !openharmony
+ 
+ package netmon
+ 
+diff --git a/net/netmon/interfaces_openharmony.go b/net/netmon/interfaces_openharmony.go
+new file mode 100644
+index 0000000..8f90405
+--- /dev/null
++++ b/net/netmon/interfaces_openharmony.go
+@@ -0,0 +1,21 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build openharmony
++
++package netmon
++
++import "tailscale.com/syncs"
++
++var openHarmonyDefaultRouteInterface syncs.AtomicValue[string]
++
++// UpdateLastKnownDefaultRouteInterface records the platform-selected default
++// route. The embedding app calls Monitor.InjectEvent after updating it.
++func UpdateLastKnownDefaultRouteInterface(interfaceName string) {
++	openHarmonyDefaultRouteInterface.Store(interfaceName)
++}
++
++func defaultRoute() (details DefaultRouteDetails, err error) {
++	details.InterfaceName = openHarmonyDefaultRouteInterface.Load()
++	return details, nil
++}
+diff --git a/net/netmon/netmon.go b/net/netmon/netmon.go
+index a7120cd..9368c45 100644
+--- a/net/netmon/netmon.go
++++ b/net/netmon/netmon.go
+@@ -408,6 +408,16 @@ func NewStatic() *Monitor {
+ 	return m
+ }
+ 
++// NewStaticWithBus returns a static Monitor with an event-bus client. It is
++// intended for hermetic constructor tests that need the complete wgengine
++// dependency graph without opening an OS route monitor.
++func NewStaticWithBus(bus *eventbus.Bus) *Monitor {
++	m := NewStatic()
++	m.b = bus.Client("netmon-static")
++	m.changed = eventbus.Publish[ChangeDelta](m.b)
++	return m
++}
++
+ // InterfaceState returns the latest snapshot of the machine's network
+ // interfaces.
+ //
+@@ -712,7 +722,10 @@ func (m *Monitor) pollWallTime() {
+ //
+ // We don't do this on mobile platforms for battery reasons, and because these
+ // platforms don't really sleep in the same way.
+-const shouldMonitorTimeJump = runtime.GOOS != "android" && runtime.GOOS != "ios" && runtime.GOOS != "plan9"
++var shouldMonitorTimeJump = runtime.GOOS != "android" &&
++	runtime.GOOS != "ios" &&
++	runtime.GOOS != "plan9" &&
++	!isOpenHarmony
+ 
+ // checkWallTimeAdvanceLocked reports whether wall time jumped more than 150% of
+ // pollWallTimeInterval, indicating we probably just came out of sleep. Once a
+diff --git a/net/netmon/netmon_linux.go b/net/netmon/netmon_linux.go
+index b7d87f9..3f80f15 100644
+--- a/net/netmon/netmon_linux.go
++++ b/net/netmon/netmon_linux.go
+@@ -1,7 +1,7 @@
+ // Copyright (c) Tailscale Inc & contributors
+ // SPDX-License-Identifier: BSD-3-Clause
+ 
+-//go:build !android
++//go:build !android && !openharmony
+ 
+ package netmon
+ 
+diff --git a/net/netmon/netmon_polling.go b/net/netmon/netmon_polling.go
+index bdeb430..a6232cc 100644
+--- a/net/netmon/netmon_polling.go
++++ b/net/netmon/netmon_polling.go
+@@ -1,7 +1,7 @@
+ // Copyright (c) Tailscale Inc & contributors
+ // SPDX-License-Identifier: BSD-3-Clause
+ 
+-//go:build (!linux && !freebsd && !windows && !darwin) || android
++//go:build (!linux && !freebsd && !windows && !darwin) || android || openharmony
+ 
+ package netmon
+ 
+diff --git a/net/netmon/platform_openharmony.go b/net/netmon/platform_openharmony.go
+new file mode 100644
+index 0000000..8511888
+--- /dev/null
++++ b/net/netmon/platform_openharmony.go
+@@ -0,0 +1,8 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build openharmony
++
++package netmon
++
++const isOpenHarmony = true
+diff --git a/net/netmon/platform_other.go b/net/netmon/platform_other.go
+new file mode 100644
+index 0000000..eaf6a09
+--- /dev/null
++++ b/net/netmon/platform_other.go
+@@ -0,0 +1,8 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build !openharmony
++
++package netmon
++
++const isOpenHarmony = false
+diff --git a/net/netmon/polling.go b/net/netmon/polling.go
+index 806f0b0..c31337f 100644
+--- a/net/netmon/polling.go
++++ b/net/netmon/polling.go
+@@ -58,7 +58,7 @@ func (pm *pollingMon) isCloudRun() bool {
+ 
+ func (pm *pollingMon) Receive() (message, error) {
+ 	d := 10 * time.Second
+-	if runtime.GOOS == "android" {
++	if runtime.GOOS == "android" || isOpenHarmony {
+ 		// We'll have Android notify the link monitor to wake up earlier,
+ 		// so this can go very slowly there, to save battery.
+ 		// https://github.com/tailscale/tailscale/issues/1427
+diff --git a/net/netns/netns_linux.go b/net/netns/netns_linux.go
+index 02b2dd8..47885ff 100644
+--- a/net/netns/netns_linux.go
++++ b/net/netns/netns_linux.go
+@@ -1,7 +1,7 @@
+ // Copyright (c) Tailscale Inc & contributors
+ // SPDX-License-Identifier: BSD-3-Clause
+ 
+-//go:build linux && !android
++//go:build linux && !android && !openharmony
+ 
+ package netns
+ 
+diff --git a/net/netns/netns_openharmony.go b/net/netns/netns_openharmony.go
+new file mode 100644
+index 0000000..02296c9
+--- /dev/null
++++ b/net/netns/netns_openharmony.go
+@@ -0,0 +1,58 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build openharmony
++
++package netns
++
++import (
++	"fmt"
++	"sync"
++	"syscall"
++
++	"tailscale.com/net/netmon"
++	"tailscale.com/types/logger"
++)
++
++var (
++	openHarmonyProtectMu   sync.Mutex
++	openHarmonyProtectFunc func(fd int) error
++)
++
++// UseSocketMark reports whether Linux SO_MARK is in use. OpenHarmony protects
++// sockets through the VpnConnection platform callback instead.
++func UseSocketMark() bool {
++	return false
++}
++
++// SetOpenHarmonyProtectFunc installs the process-global callback used to keep
++// Tailscale's outer sockets out of the VPN. A callback error is returned to
++// the socket creator and is never ignored.
++func SetOpenHarmonyProtectFunc(protect func(fd int) error) {
++	openHarmonyProtectMu.Lock()
++	openHarmonyProtectFunc = protect
++	openHarmonyProtectMu.Unlock()
++}
++
++func control(logger.Logf, *netmon.Monitor) func(
++	network, address string,
++	conn syscall.RawConn,
++) error {
++	return controlC
++}
++
++func controlC(_, _ string, conn syscall.RawConn) error {
++	var socketErr error
++	err := conn.Control(func(fd uintptr) {
++		openHarmonyProtectMu.Lock()
++		protect := openHarmonyProtectFunc
++		openHarmonyProtectMu.Unlock()
++		if protect != nil {
++			socketErr = protect(int(fd))
++		}
++	})
++	if err != nil {
++		return fmt.Errorf("RawConn.Control on %T: %w", conn, err)
++	}
++	return socketErr
++}
+diff --git a/version/platform_openharmony.go b/version/platform_openharmony.go
+new file mode 100644
+index 0000000..33ec16d
+--- /dev/null
++++ b/version/platform_openharmony.go
+@@ -0,0 +1,8 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build openharmony
++
++package version
++
++const isOpenHarmony = true
+diff --git a/version/platform_other.go b/version/platform_other.go
+new file mode 100644
+index 0000000..43c55b5
+--- /dev/null
++++ b/version/platform_other.go
+@@ -0,0 +1,8 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build !openharmony
++
++package version
++
++const isOpenHarmony = false
+diff --git a/version/prop.go b/version/prop.go
+index 59ca740..8183fcd 100644
+--- a/version/prop.go
++++ b/version/prop.go
+@@ -33,7 +33,14 @@ const (
+ 
+ // IsMobile reports whether this is a mobile client build.
+ func IsMobile() bool {
+-	return runtime.GOOS == "android" || runtime.GOOS == "ios"
++	return runtime.GOOS == "android" || runtime.GOOS == "ios" || IsOpenHarmony()
++}
++
++// IsOpenHarmony reports whether this binary was built for the explicit
++// OpenHarmony target. The custom toolchain intentionally retains
++// runtime.GOOS=="linux", so runtime.GOOS must not be used for this decision.
++func IsOpenHarmony() bool {
++	return isOpenHarmony
+ }
+ 
+ // OS returns runtime.GOOS, except instead of returning "darwin" it returns
+@@ -48,6 +55,9 @@ func OS() string {
+ 	if IsAppleTV() {
+ 		return "tvOS"
+ 	}
++	if IsOpenHarmony() {
++		return "openHarmony"
++	}
+ 	if runtime.GOOS == "ios" {
+ 		return "iOS"
+ 	}
