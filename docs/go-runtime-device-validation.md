@@ -2,9 +2,11 @@
 
 ## Gate status: Blocked
 
-No compatible HarmonyOS/OpenHarmony device or supported system image was
-connected during P1. The source-built Go shared library was not installed,
-loaded, or called in an OHOS process.
+No compatible HarmonyOS/OpenHarmony target is connected. A supported API 21
+HarmonyOS system-image payload is now installed locally, but it has not been
+provisioned as a Harmony Virtual Device (HVD), booted, or exposed through HDC.
+The source-built Go shared library was therefore not installed, loaded, or
+called in an OHOS process.
 
 The correct milestone classification is:
 
@@ -20,16 +22,18 @@ row in this document is a device pass.
 | Field | Recorded value |
 | --- | --- |
 | Device model | Blocked — no connected device |
-| System image | Blocked — DevEco emulator tooling was present, but no local system image was found |
+| System image | Installed but not provisioned: `/Users/hongzhe/Library/Huawei/Sdk/system-image/HarmonyOS-6.0.1/phone_all_arm`; API 21, `arm`, version `6.0.0.112`, guest `HarmonyOS 6.0.0.112(SP3)` |
+| Emulator executable | `/Applications/DevEco-Studio.app/Contents/tools/emulator/Emulator`; ARM64 Mach-O; DevEco `6.0.2.642` |
 | OS name/version/build | Blocked — no target to query |
 | API level | Required: API 21; not confirmed on a running target |
 | Architecture | Required: ARM64 / `arm64-v8a`; not confirmed on a running target |
 | HDC target identifier | Blocked — none returned |
-| Signing identity | Blocked — no device-test signing profile was accepted as evidence |
+| HDC tooling | Bundled `3.2.0c`; standalone SDK 20 `3.2.0b`; both return `Connect server failed` |
+| Signing capability | `hap-sign-tool.jar` is installed; local signing artifacts exist outside the repository, but tracked `build-profile.json5` has no signing configuration and no signed GoProbe HAP has passed preflight |
 | HAP SHA-256 installed | Blocked — no HAP was installed |
-| Build-side unsigned GoProbe HAP | `d5a23c6a797070da2ea2b48008cd83176fa2b4d02db1b95f10781663ca54596d`; contains both native bridge and Go probe; not installed |
-| Go probe SHA-256 | Build-side artifact: `720e0fda3039190d7163db0d5eddc39768277add00e0a0428f85ac5cd166b3b5`; not installed or run |
-| Packaged stripped Go probe SHA-256 | `57f292865a1928c6a23780276ee76b264300cb39f9bb5f30e952fb6405af8511`; separately inspected; not installed or run |
+| Build-side unsigned GoProbe HAP | `48421be6d46748ebea710022ffe44081d980be790bb4bb1e2b8536561fa74eda`; contains both native bridge and Go probe; not signed, installed, or run |
+| Go probe SHA-256 | Build-side artifact: `9ea58f3463889a52eafc851b0e27e9209cae1f32479c339f714e39b9e8a0ddff`; not installed or run |
+| Packaged stripped Go probe SHA-256 | `f4842848c74e756024f02c55b0a39d2683222481a8ac557e7be29435dbd28d06`; separately inspected; not installed or run |
 | Go version shown in app | Blocked — not observed |
 | Go target shown in app | Blocked — not observed |
 | Patch manifest shown in app | Blocked — not observed |
@@ -47,10 +51,25 @@ Connect server failed
 BLOCKED: no compatible HarmonyOS/OpenHarmony target is connected.
 ```
 
-The DevEco emulator executable was present, but no local system image was
-found. `~/.Huawei/Emulator/deployed/phone_config.json` was empty, and the only
-recorded deployed-version metadata was `6.0.2.642`; neither is a bootable test
-target.
+The system-image directory is 7.6 GiB and contains `system.img`, `vendor.img`,
+`sys_prod.img`, `userdata.img`, and `ramdisk.img` plus vendor signatures. It is
+an image payload, not a provisioned emulator. The deployed-device registry
+`/Users/hongzhe/.Huawei/Emulator/deployed/phone_config.json` is still zero
+bytes, so there is no HVD name or deployed path for the emulator to boot.
+
+Inspection of the installed DevEco device-management implementation found the
+runtime command shape used after provisioning:
+
+```text
+Emulator -hvd '<name>' -path '<deployed-path>' -t <ide-pipe> -imageRoot <image-root>
+```
+
+Those are internal launch arguments: they require an existing HVD plus an IDE
+pipe/configuration. HVD creation is exposed through DevEco Studio's device
+manager and its `createHvd` workflow; no supported standalone command-line
+provisioning entry point or documented headless creation command was found.
+The internal arguments were not invoked and no DevEco UI or global emulator
+configuration was modified.
 
 No simulator result is substituted for device evidence, and no ordinary Linux
 ARM64 execution is accepted as OHOS evidence.
@@ -129,15 +148,50 @@ target Go source commit
 patch-manifest SHA-256
 ```
 
-Run the repository device harness when a target is available:
+Run strict discovery before preparing a signed package:
 
 ```sh
-./scripts/test-go-runtime-device.sh
+./scripts/test-go-runtime-device.sh --discover
 ```
 
-The harness must fail, not skip successfully, when there is no target, the HAP
-is not a `GoProbe` build, the probe library is missing, or an expected runtime
-diagnostic is absent.
+With exactly one compatible target connected, validate the target identity,
+signed HAP, packaged AArch64 bridge, and required GoProbe dependency without
+installing:
+
+```sh
+OHOS_GO_PROBE_HAP=/absolute/path/to/signed-goprobe.hap \
+  ./scripts/test-go-runtime-device.sh --preflight
+```
+
+Then run the complete automated target sequence:
+
+```sh
+OHOS_GO_PROBE_HAP=/absolute/path/to/signed-goprobe.hap \
+  ./scripts/test-go-runtime-device.sh --run
+```
+
+The target runner installs and launches the HAP with an explicit diagnostic
+Want, drives 25 create/destroy cycles, generates one real packet only toward
+`198.18.0.2`, performs five Home/foreground transitions, samples process file
+descriptors, native threads, and resident memory after every stop, then
+force-stops and relaunches the process once. Evidence is retained under
+`build/p2-device-evidence/`.
+
+The in-app harness makes 10,000 verified C-to-Go echo calls per lifecycle
+cycle, exercises the stress and callback operations, starts and joins at least
+1,000 short Go goroutines, and forces 100 GC cycles. Standardized markers are
+validated for runtime identity, TUN reads, stress thresholds, deterministic
+stop counters, lifecycle completion, and crash absence.
+
+The harness fails rather than skipping successfully when there is no exact
+target, target ABI/API is unsuitable, the HAP is unsigned, the package is not
+a `GoProbe` build, the probe dependency is missing, runtime counters are below
+the gate, resources grow monotonically, or expected evidence is absent.
+Host-only selection and log-parser regression tests are:
+
+```sh
+./tests/scripts/go-runtime-device-harness-test.sh
+```
 
 ## Acceptance results
 

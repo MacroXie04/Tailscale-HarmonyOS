@@ -2,9 +2,14 @@
 
 ## Status
 
-No simulator, system image, or real device was available during this
-milestone. Every case below is **not run**. A successful HAP build and host
-native test do not satisfy any device-verification row.
+An API 21 HarmonyOS `6.0.0.112(SP3)` phone image is installed at
+`/Users/hongzhe/Library/Huawei/Sdk/system-image/HarmonyOS-6.0.1/phone_all_arm`,
+and the ARM64 emulator executable is installed at
+`/Applications/DevEco-Studio.app/Contents/tools/emulator/Emulator`. No HVD has
+been provisioned or booted, `phone_config.json` is empty, and both installed
+HDC clients report `Connect server failed`. No real device is connected.
+Every case below is therefore **not run**. A successful HAP build, installed
+image payload, or host native test does not satisfy a device-verification row.
 
 ## Required target and evidence
 

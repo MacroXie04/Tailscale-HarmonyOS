@@ -288,13 +288,26 @@ Target testing must use an isolated address only:
 11. Repeat at least 25 VPN cycles while checking file descriptors, native
     threads, goroutines, native memory, and Go heap.
 
-Target discovery is currently blocked:
+Target discovery currently fails closed because no provisioned target is
+connected:
 
 ```sh
 ./scripts/test-go-runtime-device.sh --discover
 ```
 
-When a compatible target and signed HAP are available, follow
+When a compatible target and signed GoProbe HAP are available, run the strict
+preflight and automated target suite:
+
+```sh
+OHOS_GO_PROBE_HAP=/absolute/path/to/signed-goprobe.hap \
+  ./scripts/test-go-runtime-device.sh --preflight
+OHOS_GO_PROBE_HAP=/absolute/path/to/signed-goprobe.hap \
+  ./scripts/test-go-runtime-device.sh --run
+```
+
+The runner performs the required 10,000-call runtime workload, 25 VPN
+create/destroy cycles, real isolated-route TUN read, five background/foreground
+transitions, resource sampling, and one force-stop/relaunch. Follow
 [the Go runtime device validation plan](docs/go-runtime-device-validation.md).
 
 The original P0 C++ reader can still be tested separately:

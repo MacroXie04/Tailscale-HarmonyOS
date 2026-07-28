@@ -33,7 +33,8 @@ func TestProbeStateLifecycleAndStress(t *testing.T) {
 		t.Fatalf("second stop returned %d", result)
 	}
 	stats := state.statsSnapshot()
-	if stats.running || stats.allocations < 1000 || stats.gcCycles < 10 {
+	if stats.running || stats.allocations < 1000 || stats.gcCycles < 10 ||
+		stats.goroutinesStarted < 101 {
 		t.Fatalf("unexpected stats: %+v", stats)
 	}
 	if stats.goroutinesStarted != stats.goroutinesStopped {

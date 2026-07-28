@@ -6,6 +6,7 @@
 #include "go_probe_bridge.h"
 
 #include <array>
+#include <cstring>
 #include <shared_mutex>
 #include <utility>
 
@@ -22,6 +23,7 @@ namespace {
 
 #if defined(TS_HARMONY_ENGINE_MODE_GO_PROBE)
 constexpr size_t kMaximumDiagnosticLength = 4096;
+constexpr uint64_t kMaximumTargetStressIterations = 100000;
 
 std::string BoundedString(const char *value)
 {
@@ -230,10 +232,43 @@ public:
             }
             return false;
         }
+        if (iterations == 0 || iterations > kMaximumTargetStressIterations) {
+            if (error != nullptr) {
+                *error = "GoProbe stress iterations are outside the bounded range";
+            }
+            return false;
+        }
 
         std::array<uint8_t, 8> input{};
+        for (uint64_t call = 0; call < iterations; ++call) {
+            for (size_t index = 0; index < input.size(); ++index) {
+                input[index] =
+                    static_cast<uint8_t>((call >> (index * 8U)) & 0xFFU);
+            }
+            uint8_t *echo_output = nullptr;
+            size_t echo_output_length = 0;
+            const ts_probe_result echo_result = ts_probe_call(
+                probe_, TS_PROBE_OPERATION_ECHO, input.data(), input.size(),
+                &echo_output, &echo_output_length);
+            const bool echo_matches =
+                echo_result == TS_PROBE_OK &&
+                echo_output_length == input.size() &&
+                echo_output != nullptr &&
+                std::memcmp(echo_output, input.data(), input.size()) == 0;
+            ts_probe_buffer_free(echo_output);
+            if (!echo_matches) {
+                if (error != nullptr) {
+                    *error = echo_result == TS_PROBE_OK
+                        ? "GoProbe ABI echo returned invalid data"
+                        : "GoProbe ABI echo failed: " + ResultMessage(echo_result);
+                }
+                return false;
+            }
+        }
+
         for (size_t index = 0; index < input.size(); ++index) {
-            input[index] = static_cast<uint8_t>((iterations >> (index * 8U)) & 0xFFU);
+            input[index] =
+                static_cast<uint8_t>((iterations >> (index * 8U)) & 0xFFU);
         }
         uint8_t *output = nullptr;
         size_t output_length = 0;
@@ -250,6 +285,21 @@ public:
         if (output_length != sizeof(uint64_t)) {
             if (error != nullptr) {
                 *error = "GoProbe returned an invalid stress-cycle response";
+            }
+            return false;
+        }
+        uint8_t *callback_output = nullptr;
+        size_t callback_output_length = 0;
+        const ts_probe_result callback_result = ts_probe_call(
+            probe_, TS_PROBE_OPERATION_CALLBACK, nullptr, 0, &callback_output,
+            &callback_output_length);
+        ts_probe_buffer_free(callback_output);
+        if (callback_result != TS_PROBE_OK || callback_output_length != 0) {
+            if (error != nullptr) {
+                *error = callback_result == TS_PROBE_OK
+                    ? "GoProbe callback cycle returned unexpected data"
+                    : "GoProbe callback cycle failed: " +
+                        ResultMessage(callback_result);
             }
             return false;
         }
@@ -315,6 +365,29 @@ public:
                 }
                 return false;
             }
+#if defined(TS_HARMONY_USE_HILOG)
+            ts_probe_stats stopped_stats{};
+            stopped_stats.struct_size = sizeof(stopped_stats);
+            stopped_stats.abi_version = TS_PROBE_ABI_VERSION_CURRENT;
+            if (ts_probe_get_stats(probe_, &stopped_stats) == TS_PROBE_OK) {
+                OH_LOG_Print(
+                    LOG_APP, LOG_INFO, 0x0000, "TailnetGoProbe",
+                    "P2_STOP_STATS calls=%{public}llu "
+                    "goroutines_started=%{public}llu "
+                    "goroutines_stopped=%{public}llu "
+                    "gc_cycles=%{public}llu packets=%{public}llu "
+                    "bytes=%{public}llu last_error=%{public}d",
+                    static_cast<unsigned long long>(stopped_stats.calls),
+                    static_cast<unsigned long long>(
+                        stopped_stats.goroutines_started),
+                    static_cast<unsigned long long>(
+                        stopped_stats.goroutines_stopped),
+                    static_cast<unsigned long long>(stopped_stats.gc_cycles),
+                    static_cast<unsigned long long>(stopped_stats.packets_read),
+                    static_cast<unsigned long long>(stopped_stats.bytes_read),
+                    stopped_stats.last_error_code);
+            }
+#endif
             const ts_probe_result destroy_result = ts_probe_destroy(&probe_);
             if (destroy_result != TS_PROBE_OK) {
                 if (error != nullptr) {

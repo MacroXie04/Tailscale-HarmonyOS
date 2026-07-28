@@ -187,7 +187,11 @@ func (state *probeState) runStress(iterations uint64) {
 			runtime.GC()
 			state.gcCycles.Add(1)
 		}
-		if index%1000 == 0 {
+		// The target gate invokes this workload with 10,000 iterations. One
+		// short-lived timer goroutine per ten iterations exercises 1,000
+		// goroutine/channel/timer start-stop operations while the existing
+		// 100-iteration GC cadence forces exactly 100 collection cycles.
+		if index%10 == 0 {
 			wait.Add(1)
 			state.goroutinesStarted.Add(1)
 			go func() {

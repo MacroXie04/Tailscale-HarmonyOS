@@ -6,7 +6,14 @@ import {
   NativeTunBridge,
   TunStats
 } from '../native/NativeTunBridge';
-import { DiagnosticRedactor } from '../utils/Logger';
+import {
+  P2_DEFAULT_LIFECYCLE_CYCLES,
+  P2DeviceHarness,
+  P2HarnessProgress,
+  P2_HARNESS_CYCLES_KEY,
+  P2_HARNESS_REQUEST_KEY
+} from '../diagnostics/P2DeviceHarness';
+import { DiagnosticRedactor, Logger } from '../utils/Logger';
 import { VpnController } from '../vpn/VpnController';
 import { VpnState, VpnStateSnapshot } from '../vpn/VpnState';
 
@@ -48,12 +55,27 @@ struct Index {
   @State goGcCycles: number = 0;
   @State goLastErrorCode: number = 0;
   @State diagnosticsExpanded: boolean = false;
+  @State p2HarnessRunning: boolean = false;
+  @State p2HarnessCycle: number = 0;
+  @State p2HarnessTotal: number = P2_DEFAULT_LIFECYCLE_CYCLES;
+  @State p2HarnessDetail: string = 'Target harness has not run';
 
   aboutToAppear(): void {
     this.refresh();
     this.timerId = setInterval(() => {
       this.refresh();
     }, 500);
+    const requested: boolean =
+      AppStorage.get<boolean>(P2_HARNESS_REQUEST_KEY) === true;
+    if (requested) {
+      AppStorage.set<boolean>(P2_HARNESS_REQUEST_KEY, false);
+      const configuredCycles: number =
+        AppStorage.get<number>(P2_HARNESS_CYCLES_KEY) ??
+        P2_DEFAULT_LIFECYCLE_CYCLES;
+      setTimeout(() => {
+        this.runP2DeviceHarness(configuredCycles);
+      }, 0);
+    }
   }
 
   aboutToDisappear(): void {
@@ -132,6 +154,34 @@ struct Index {
       this.refresh();
     });
     this.refresh();
+  }
+
+  private runP2DeviceHarness(
+    cycles: number = P2_DEFAULT_LIFECYCLE_CYCLES
+  ): void {
+    if (this.p2HarnessRunning) {
+      return;
+    }
+    this.p2HarnessRunning = true;
+    this.p2HarnessCycle = 0;
+    this.p2HarnessTotal = cycles;
+    this.p2HarnessDetail = 'Preparing target runtime verification';
+    const harness: P2DeviceHarness = new P2DeviceHarness(
+      this.controller,
+      (progress: P2HarnessProgress) => {
+        this.p2HarnessRunning = progress.running;
+        this.p2HarnessCycle = progress.cycle;
+        this.p2HarnessTotal = progress.totalCycles;
+        this.p2HarnessDetail = progress.detail;
+        this.refresh();
+      });
+    harness.run(cycles).catch((error: Error) => {
+      this.p2HarnessRunning = false;
+      this.p2HarnessDetail =
+        'Target harness failed: ' + DiagnosticRedactor.redact(error.message);
+      Logger.error(this.p2HarnessDetail);
+      this.refresh();
+    });
   }
 
   private stateTitle(): string {
@@ -222,8 +272,8 @@ struct Index {
             Button('Start Test Tunnel')
               .layoutWeight(1)
               .height(48)
-              .enabled(this.startEnabled)
-              .opacity(this.startEnabled ? 1.0 : 0.45)
+              .enabled(this.startEnabled && !this.p2HarnessRunning)
+              .opacity(this.startEnabled && !this.p2HarnessRunning ? 1.0 : 0.45)
               .backgroundColor($r('app.color.accent'))
               .fontColor($r('app.color.surface'))
               .accessibilityText('Request VPN authorization and start isolated test tunnel')
@@ -233,8 +283,8 @@ struct Index {
             Button('Disconnect')
               .layoutWeight(1)
               .height(48)
-              .enabled(this.stopEnabled)
-              .opacity(this.stopEnabled ? 1.0 : 0.45)
+              .enabled(this.stopEnabled && !this.p2HarnessRunning)
+              .opacity(this.stopEnabled && !this.p2HarnessRunning ? 1.0 : 0.45)
               .backgroundColor(Color.Transparent)
               .fontColor($r('app.color.danger'))
               .border({
@@ -512,6 +562,52 @@ struct Index {
               .fontColor($r('app.color.secondary_text'))
               .width('100%')
           }
+        }
+        .width('100%')
+        .padding(18)
+        .backgroundColor($r('app.color.surface'))
+        .borderRadius(16)
+
+        Column({ space: 10 }) {
+          Text('P2 Target Harness')
+            .fontSize(17)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.primary_text'))
+            .width('100%')
+          Text(this.p2HarnessDetail)
+            .fontSize(13)
+            .fontColor($r('app.color.secondary_text'))
+            .width('100%')
+          Text(
+            'Cycle ' + this.p2HarnessCycle.toString() +
+            ' of ' + this.p2HarnessTotal.toString())
+            .fontSize(13)
+            .fontColor($r('app.color.secondary_text'))
+            .width('100%')
+          Button(this.p2HarnessRunning ?
+            'P2 Harness Running' : 'Run 25-Cycle P2 Harness')
+            .height(44)
+            .width('100%')
+            .enabled(!this.p2HarnessRunning && this.engineMode === 'GoProbe')
+            .opacity(!this.p2HarnessRunning && this.engineMode === 'GoProbe' ?
+              1.0 : 0.45)
+            .backgroundColor(Color.Transparent)
+            .fontColor($r('app.color.accent'))
+            .border({
+              width: 1,
+              color: $r('app.color.accent'),
+              radius: 22
+            })
+            .accessibilityText('Run automated P2 target runtime and TUN lifecycle harness')
+            .onClick(() => {
+              this.runP2DeviceHarness();
+            })
+          Text(
+            'Uses only the isolated 198.18.0.0/15 route. Host-side evidence ' +
+            'collection and VPN authorization remain mandatory.')
+            .fontSize(12)
+            .fontColor($r('app.color.secondary_text'))
+            .width('100%')
         }
         .width('100%')
         .padding(18)

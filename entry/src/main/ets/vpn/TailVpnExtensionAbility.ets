@@ -13,6 +13,8 @@ import { Logger } from '../utils/Logger';
 import { VpnConfigFactory } from './VpnConfigFactory';
 import { VpnRuntime, VpnState, VpnStopDelegate } from './VpnState';
 
+const P2_RUNTIME_STRESS_ITERATIONS: number = 10000;
+
 export default class TailVpnExtensionAbility extends VpnExtensionAbility implements VpnStopDelegate {
   private connection: vpnExtension.VpnConnection | undefined = undefined;
   private tunFd: number = -1;
@@ -116,7 +118,17 @@ export default class TailVpnExtensionAbility extends VpnExtensionAbility impleme
           throw new Error('VPN startup was cancelled');
         }
         NativeTunBridge.attachTunToGoProbe(this.tunFd);
-        await NativeTunBridge.runGoStressCycle(1000);
+        await NativeTunBridge.runGoStressCycle(P2_RUNTIME_STRESS_ITERATIONS);
+        const stress: GoProbeStats = NativeTunBridge.getGoProbeStats();
+        if (!stress.running ||
+          stress.calls < 10002 ||
+          stress.goroutinesStarted < 1002 ||
+          stress.goroutinesStopped < 1000 ||
+          stress.goroutinesStarted - stress.goroutinesStopped > 2 ||
+          stress.gcCycles < 100 ||
+          stress.lastErrorCode !== 0) {
+          throw new Error('GoProbe did not satisfy the bounded P2 runtime stress gate');
+        }
       } else {
         NativeTunBridge.startTunReader(this.tunFd);
       }
