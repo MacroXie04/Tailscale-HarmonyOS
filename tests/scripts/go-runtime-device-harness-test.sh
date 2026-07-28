@@ -46,12 +46,12 @@ printf '%s\n' \
   'fi' \
   'if [[ "$1" == "-t" && "$3 $4 $5" == "shell param get" ]]; then' \
   '  case "$6" in' \
-  '    const.product.cpu.abilist) printf "arm64-v8a\n" ;;' \
-  '    const.product.cpu.abi) printf "arm64-v8a\n" ;;' \
-  '    const.ohos.apiversion) printf "21\n" ;;' \
-  '    const.product.model) printf "P2 Fake Target\n" ;;' \
-  '    const.ohos.fullname) printf "HarmonyOS 6.0.0.112(SP3)\n" ;;' \
-  '    const.product.software.version) printf "HarmonyOS 6.0.0.112(SP3)\n" ;;' \
+  '    const.product.cpu.abilist) printf "  arm64-v8a  \r\n" ;;' \
+  '    const.product.cpu.abi) printf "  arm64-v8a  \r\n" ;;' \
+  '    const.ohos.apiversion) printf "  21  \r\n" ;;' \
+  '    const.product.model) printf "  P2 Fake Target  \r\n" ;;' \
+  '    const.ohos.fullname) printf "  HarmonyOS 6.0.0.112(SP3)  \r\n" ;;' \
+  '    const.product.software.version) printf "  HarmonyOS 6.0.0.112(SP3)  \r\n" ;;' \
   '    *) exit 1 ;;' \
   '  esac' \
   '  exit 0' \

@@ -104,7 +104,12 @@ read_target_parameter() {
   fi
   printf '%s\n' "${value}" |
     tr -d '\r' |
-    awk 'NF { line=$0 } END { print line }'
+    awk '
+      NF { line=$0 }
+      END {
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+        print line
+      }'
 }
 
 verify_target_identity() {
