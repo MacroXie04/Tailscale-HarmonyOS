@@ -22,6 +22,11 @@ import {
   AuthUrlPolicy,
   LinkOpener
 } from '../main/ets/auth/AuthBrowserLauncher';
+import {
+  NetworkSnapshot,
+  NetworkSnapshotCoalescer,
+  PhysicalBearer
+} from '../main/ets/network/HarmonyNetworkMonitor';
 
 class RecordingLinkOpener implements LinkOpener {
   readonly opened: Array<string> = [];
@@ -326,6 +331,55 @@ export default function utilityTest(): void {
       }
       expect(rejected).assertTrue();
       expect(launcher.hasPendingUrl()).assertFalse();
+    });
+
+    it('coalescesDuplicateNetworkEventsAndKeepsGenerationSafeSnapshots', 0, () => {
+      const coalescer: NetworkSnapshotCoalescer =
+        new NetworkSnapshotCoalescer();
+      const wifi: NetworkSnapshot = new NetworkSnapshot(
+        0,
+        true,
+        101,
+        PhysicalBearer.WiFi,
+        'wlan0',
+        ['192.0.2.10/24', '2001:db8::10/64'],
+        ['192.0.2.53'],
+        false,
+        false,
+        true,
+        true,
+        true);
+      const first: NetworkSnapshot | undefined = coalescer.accept(wifi);
+      const duplicate: NetworkSnapshot | undefined =
+        coalescer.accept(wifi.withRevision(999));
+      expect(first?.revision).assertEqual(1);
+      expect(duplicate === undefined).assertTrue();
+
+      const cellular: NetworkSnapshot = new NetworkSnapshot(
+        0,
+        true,
+        102,
+        PhysicalBearer.Cellular,
+        'rmnet0',
+        ['198.51.100.20/32'],
+        ['198.51.100.53'],
+        true,
+        false,
+        true,
+        true,
+        false);
+      const transitioned: NetworkSnapshot | undefined =
+        coalescer.accept(cellular);
+      expect(transitioned?.revision).assertEqual(2);
+      expect(transitioned?.bearer).assertEqual(PhysicalBearer.Cellular);
+
+      const offline: NetworkSnapshot | undefined =
+        coalescer.accept(NetworkSnapshot.offline());
+      expect(offline?.revision).assertEqual(3);
+      const exposedAddresses: Array<string> =
+        transitioned?.addresses ?? [];
+      exposedAddresses.push('203.0.113.5/32');
+      expect(transitioned?.addresses.length).assertEqual(1);
     });
   });
 }
