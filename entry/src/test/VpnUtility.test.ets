@@ -10,6 +10,12 @@ import {
 } from '../main/ets/vpn/VpnConfigFactory';
 import { vpnExtension } from '@kit.NetworkKit';
 import { UnavailableSecureStore } from '../main/ets/security/SecureStore';
+import {
+  DnsConfigPayload,
+  RouterConfigPayload,
+  VpnRoutePlan,
+  VpnRoutePlanner
+} from '../main/ets/vpn/VpnRoutePlanner';
 
 export default function utilityTest(): void {
   describe('VpnUtilities', () => {
@@ -63,6 +69,150 @@ export default function utilityTest(): void {
         rejected = true;
       }
       expect(rejected).assertTrue();
+    });
+
+    it('plansDeduplicatedIPv4RoutesDnsAndExplicitIpv6Suppression', 0, () => {
+      const router: RouterConfigPayload = {
+        schema: 1,
+        active: true,
+        localAddrs: [
+          '100.64.10.20/32',
+          '100.64.10.20/32',
+          'fd7a:115c:a1e0::1/128'
+        ],
+        routes: [
+          '100.64.0.0/10',
+          '100.64.0.1/10',
+          '0.0.0.0/0',
+          'fd7a:115c:a1e0::/48'
+        ],
+        localRoutes: ['192.168.1.0/24', '192.168.1.99/24'],
+        subnetRoutes: ['10.0.0.0/8'],
+        mtu: 1280
+      };
+      const dns: DnsConfigPayload = {
+        schema: 1,
+        active: true,
+        hosts: [{ address: '100.64.10.20', hosts: ['device.example.ts.net'] }],
+        nameservers: [
+          '100.100.100.100',
+          '100.100.100.100',
+          'fd7a:115c:a1e0::53'
+        ],
+        searchDomains: ['Example.TS.Net.', 'example.ts.net'],
+        matchDomains: ['example.ts.net']
+      };
+
+      const plan: VpnRoutePlan = VpnRoutePlanner.plan(router, dns);
+      expect(plan.active).assertTrue();
+      expect(plan.defaultRouteActive).assertTrue();
+      expect(plan.ipv6Suppressed).assertTrue();
+      expect(plan.splitDnsDegraded).assertTrue();
+      expect(plan.hostsUnsupported).assertTrue();
+      expect(plan.config !== undefined).assertTrue();
+      if (plan.config !== undefined) {
+        expect(plan.config.addresses.length).assertEqual(1);
+        expect(plan.config.routes?.length).assertEqual(3);
+        expect(plan.config.routes?.[0].destination.address.address)
+          .assertEqual('100.64.0.0');
+        expect(plan.config.routes?.[1].isDefaultRoute).assertTrue();
+        expect(plan.config.routes?.[2].isExcludedRoute).assertTrue();
+        expect(plan.config.dnsAddresses?.length).assertEqual(1);
+        expect(plan.config.dnsAddresses?.[0]).assertEqual('100.100.100.100');
+        expect(plan.config.searchDomains?.[0]).assertEqual('example.ts.net');
+        expect(plan.config.isIPv6Accepted).assertFalse();
+      }
+    });
+
+    it('doesNotInstallAdvertisedSubnetRoutesAsClientRoutes', 0, () => {
+      const router: RouterConfigPayload = {
+        schema: 1,
+        active: true,
+        localAddrs: ['100.64.10.20/32'],
+        routes: ['100.64.0.0/10'],
+        subnetRoutes: ['10.1.0.0/16']
+      };
+      const dns: DnsConfigPayload = { schema: 1, active: false };
+      const plan: VpnRoutePlan = VpnRoutePlanner.plan(router, dns);
+      expect(plan.config?.routes?.length).assertEqual(1);
+      expect(plan.config?.routes?.[0].destination.address.address)
+        .assertEqual('100.64.0.0');
+    });
+
+    it('rejectsAmbiguousOrUnsafeVpnRoutePlans', 0, () => {
+      const dns: DnsConfigPayload = { schema: 1, active: false };
+      const conflict: RouterConfigPayload = {
+        schema: 1,
+        active: true,
+        localAddrs: ['100.64.10.20/32'],
+        routes: ['192.168.1.0/24'],
+        localRoutes: ['192.168.1.99/24']
+      };
+      const bypass: RouterConfigPayload = {
+        schema: 1,
+        active: true,
+        localAddrs: ['100.64.10.20/32'],
+        routes: ['100.64.0.0/10'],
+        localRoutes: ['0.0.0.0/0']
+      };
+      const invalidMtu: RouterConfigPayload = {
+        schema: 1,
+        active: true,
+        localAddrs: ['100.64.10.20/32'],
+        routes: ['100.64.0.0/10'],
+        mtu: 1501
+      };
+      let conflictRejected: boolean = false;
+      let bypassRejected: boolean = false;
+      let mtuRejected: boolean = false;
+      try {
+        VpnRoutePlanner.plan(conflict, dns);
+      } catch (error) {
+        conflictRejected = true;
+      }
+      try {
+        VpnRoutePlanner.plan(bypass, dns);
+      } catch (error) {
+        bypassRejected = true;
+      }
+      try {
+        VpnRoutePlanner.plan(invalidMtu, dns);
+      } catch (error) {
+        mtuRejected = true;
+      }
+      expect(conflictRejected).assertTrue();
+      expect(bypassRejected).assertTrue();
+      expect(mtuRejected).assertTrue();
+    });
+
+    it('requiresAnIpv4AddressAndDisablesDnsWithTheRouter', 0, () => {
+      const dns: DnsConfigPayload = {
+        schema: 1,
+        active: true,
+        nameservers: ['100.100.100.100']
+      };
+      let missingIpv4Rejected: boolean = false;
+      let dnsWithoutRouterRejected: boolean = false;
+      try {
+        VpnRoutePlanner.plan({
+          schema: 1,
+          active: true,
+          localAddrs: ['fd7a:115c:a1e0::1/128'],
+          routes: ['fd7a:115c:a1e0::/48']
+        }, { schema: 1, active: false });
+      } catch (error) {
+        missingIpv4Rejected = true;
+      }
+      try {
+        VpnRoutePlanner.plan({
+          schema: 1,
+          active: false
+        }, dns);
+      } catch (error) {
+        dnsWithoutRouterRejected = true;
+      }
+      expect(missingIpv4Rejected).assertTrue();
+      expect(dnsWithoutRouterRejected).assertTrue();
     });
   });
 }
