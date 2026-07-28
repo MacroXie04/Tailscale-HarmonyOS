@@ -60,6 +60,50 @@ diff --git a/ipn/ipnlocal/local.go b/ipn/ipnlocal/local.go
 index b5a0a35..f241d63 100644
 --- a/ipn/ipnlocal/local.go
 +++ b/ipn/ipnlocal/local.go
+@@ -3139,6 +3139,18 @@ var internalAndExternalInterfaceFilter = []netip.Prefix{
+ 	tsaddr.TailscaleULARange(),
+ }
+ 
++func platformSupportsExitNodeLANAccess(goos string, isOpenHarmony bool) bool {
++	if isOpenHarmony {
++		return true
++	}
++	switch goos {
++	case "linux", "windows", "darwin", "ios", "android", "openbsd":
++		return true
++	default:
++		return false
++	}
++}
++
+ // internalAndExternalInterfaces splits interface routes into "internal"
+ // and "external" sets. Internal routes are those of virtual ethernet
+ // network interfaces used by guest VMs and containers, such as WSL and
+@@ -5868,21 +5880,18 @@ func (b *LocalBackend) authReconfig() {
+ 		if err != nil {
+ 			b.logf("failed to discover interface ips: %v", err)
+ 		}
+-		switch runtime.GOOS {
+-		case "linux", "windows", "darwin", "ios", "android", "openbsd":
++		if platformSupportsExitNodeLANAccess(runtime.GOOS, version.IsOpenHarmony()) {
+ 			rs.LocalRoutes = internalIPs // unconditionally allow access to guest VM networks
+ 			if prefs.ExitNodeAllowLANAccess() {
+ 				rs.LocalRoutes = append(rs.LocalRoutes, externalIPs...)
+ 			} else {
+ 				// Explicitly add routes to the local network so that we do not
+ 				// leak any traffic.
+ 				rs.Routes = append(rs.Routes, externalIPs...)
+ 			}
+ 			b.logf("allowing exit node access to local IPs: %v", rs.LocalRoutes)
+-		default:
+-			if prefs.ExitNodeAllowLANAccess() {
+-				b.logf("warning: ExitNodeAllowLANAccess has no effect on " + runtime.GOOS)
+-			}
++		} else if prefs.ExitNodeAllowLANAccess() {
++			b.logf("warning: ExitNodeAllowLANAccess has no effect on " + runtime.GOOS)
+ 		}
+ 	}
+ 
 @@ -8325,10 +8325,15 @@ var (
  	metricIPForwardingCheckError = clientmetric.NewCounter("localbackend_ip_forwarding_check_error")
  )
@@ -116,6 +160,42 @@ index 0000000..4ea1789
 +	}
 +}
 +
+diff --git a/ipn/ipnlocal/exit_node_platform_test.go b/ipn/ipnlocal/exit_node_platform_test.go
+new file mode 100644
+index 0000000..7cf1241
+--- /dev/null
++++ b/ipn/ipnlocal/exit_node_platform_test.go
+@@ -0,0 +1,30 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++package ipnlocal
++
++import "testing"
++
++func TestPlatformSupportsExitNodeLANAccess(t *testing.T) {
++	for _, test := range []struct {
++		goos          string
++		isOpenHarmony bool
++		want          bool
++	}{
++		{"linux", false, true},
++		{"windows", false, true},
++		{"ios", false, true},
++		{"plan9", false, false},
++		{"linux", true, true},
++		{"openharmony", true, true},
++	} {
++		got := platformSupportsExitNodeLANAccess(
++			test.goos,
++			test.isOpenHarmony,
++		)
++		if got != test.want {
++			t.Errorf("platformSupportsExitNodeLANAccess(%q, %v) = %v, want %v",
++				test.goos, test.isOpenHarmony, got, test.want)
++		}
++	}
++}
 diff --git a/net/tstun/wrap.go b/net/tstun/wrap.go
 index cd75aff..4ca5f92 100644
 --- a/net/tstun/wrap.go

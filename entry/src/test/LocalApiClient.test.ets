@@ -72,6 +72,13 @@ interface MaskedPrefsPayload {
   WantRunningSet: boolean;
 }
 
+interface ExitNodePrefsPayload {
+  ExitNodeID: string;
+  ExitNodeIDSet: boolean;
+  ExitNodeAllowLANAccess: boolean;
+  ExitNodeAllowLANAccessSet: boolean;
+}
+
 function jsonResponse(status: number, json: string): LocalApiResponse {
   return new LocalApiResponse(
     LocalApiNativeResult.Ok,
@@ -196,7 +203,9 @@ export default function localApiClientTest(): void {
           '"ExitNodeStatus":{"ID":"peer-1","Online":true},' +
           '"Peer":{"nodekey:synthetic":{"ID":"peer-1",' +
           '"HostName":"exit","DNSName":"exit.example.ts.net.",' +
-          '"Online":true,"ExitNode":true,"ExitNodeOption":true,' +
+          '"Online":true,"Active":true,"CurAddr":"192.0.2.8:41641",' +
+          '"Relay":"sfo","LastSeen":"2026-07-28T01:02:03Z",' +
+          '"ExitNode":true,"ExitNodeOption":true,' +
           '"TailscaleIPs":["100.64.0.2"]}}}'));
 
       const status: TailscaleStatusView = await client.status();
@@ -211,8 +220,47 @@ export default function localApiClientTest(): void {
       expect(status.exitNodes.length).assertEqual(1);
       expect(status.exitNodes[0].selected).assertTrue();
       expect(status.exitNodes[0].keyValid).assertTrue();
+      expect(status.peers[0].currentEndpoint)
+        .assertEqual('192.0.2.8:41641');
+      expect(status.peers[0].relayRegion).assertEqual('sfo');
+      expect(status.peers[0].lastSeen)
+        .assertEqual('2026-07-28T01:02:03Z');
       expect(transport.requests[0].path)
         .assertEqual(LOCAL_API_STATUS_PATH);
+    });
+
+    it('appliesMaskedExitNodePrefsByStableId', 0, async () => {
+      const transport: FakeLocalApiTransport =
+        new FakeLocalApiTransport();
+      const client: TailscaleLocalApiClient =
+        new TailscaleLocalApiClient(transport, new FixedClock());
+      transport.enqueue(jsonResponse(
+        200,
+        '{"ControlURL":"https://controlplane.tailscale.com",' +
+          '"WantRunning":true,"LoggedOut":false,' +
+          '"ExitNodeID":"node-123","ExitNodeAllowLANAccess":true}'));
+      const prefs = await client.setExitNodePreference(
+        'node-123',
+        true);
+
+      expect(prefs.exitNodeId).assertEqual('node-123');
+      expect(prefs.exitNodeAllowLanAccess).assertTrue();
+      expect(transport.requests.length).assertEqual(1);
+      expect(transport.requests[0].method)
+        .assertEqual(LocalApiMethod.Patch);
+      expect(transport.requests[0].path)
+        .assertEqual(LOCAL_API_PREFS_PATH);
+      const payload: ExitNodePrefsPayload = JSON.parse(
+        LocalApiCodec.decodeUtf8(transport.requests[0].body, 1000));
+      expect(payload.ExitNodeID).assertEqual('node-123');
+      expect(payload.ExitNodeIDSet).assertTrue();
+      expect(payload.ExitNodeAllowLANAccess).assertTrue();
+      expect(payload.ExitNodeAllowLANAccessSet).assertTrue();
+
+      expect(await errorCode(
+        client.setExitNodePreference('bad id', false)))
+        .assertEqual(LocalApiErrorCode.InvalidRequest);
+      expect(transport.requests.length).assertEqual(1);
     });
 
     it('rejectsNativeHttpOversizedMalformedAndInvalidUtf8Responses',

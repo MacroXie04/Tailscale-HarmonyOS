@@ -512,6 +512,14 @@ export class LoginController {
     return status.profiles;
   }
 
+  async refreshCurrentState(
+    allowDebugLocalHttp: boolean = false
+  ): Promise<boolean> {
+    return this.refreshGeneration(
+      this.stateStore.snapshot().engineGeneration,
+      allowDebugLocalHttp);
+  }
+
   async switchProfile(profileId: string,
     allowDebugLocalHttp: boolean = false): Promise<boolean> {
     const startingGeneration: number =
@@ -542,6 +550,16 @@ export class LoginController {
         ErrorCategory.Authentication,
         'The selected Tailscale profile does not exist.');
     }
+    let selectedControlServer: ControlServerSelection;
+    try {
+      selectedControlServer = ControlServerPolicy.validate(
+        selected.controlUrl, allowDebugLocalHttp);
+    } catch (error) {
+      return this.failCurrentGeneration(
+        new Error('invalid profile control server'),
+        ErrorCategory.Authentication,
+        'The selected profile uses a control server that is not allowed.');
+    }
 
     this.cancelActiveOperation();
     const operation: AsyncOperationContext =
@@ -561,8 +579,7 @@ export class LoginController {
       if (!this.isActive(operation)) {
         return false;
       }
-      this.selectionValue = ControlServerPolicy.validate(
-        selected.controlUrl, allowDebugLocalHttp);
+      this.selectionValue = selectedControlServer;
       const status: TailscaleStatusView = await this.backend.status();
       const prefs: TailscalePrefsView = await this.backend.prefs();
       const updatedProfiles: TailscaleProfileStatusView =
@@ -934,6 +951,12 @@ export class LoginController {
         peer.displayName,
         peer.dnsName,
         peer.online,
+        peer.active,
+        peer.currentEndpoint,
+        peer.relayRegion,
+        peer.lastSeen,
+        peer.keyExpiry,
+        peer.exitNodeOption,
         peer.addresses));
     }
     let tailnetName: string = '';

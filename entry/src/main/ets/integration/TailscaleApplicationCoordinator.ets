@@ -12,9 +12,40 @@ import {
   TailscaleLocalApiClient
 } from '../backend/LocalApiClient';
 import {
+  TailscaleBackendState,
+  TailscaleExitNodeCandidateView,
+  TailscaleLoginProfileView,
+  TailscaleProfileStatusView,
+  TailscalePrefsView,
+  TailscaleStatusView
+} from '../backend/LocalApiModels';
+import {
+  ExitNodeActivation,
+  ExitNodeActivationEvidence,
+  ExitNodeActivationPolicy,
+  ExitNodeActivationState,
+  ExitNodeCandidate,
+  ExitNodeCandidateSet,
+  ExitNodePreferencePatch,
+  ExitNodeRecoveryAction,
+  ExitNodeSource
+} from '../exitnode/ExitNodePolicy';
+import {
+  ApplicationStatePatch,
   ApplicationStateSnapshot,
-  ApplicationStateStore
+  ApplicationStateStore,
+  AsyncOperationContext,
+  EngineState,
+  EngineStateSnapshot,
+  ExitNodeCandidateSnapshot,
+  ExitNodeState,
+  ExitNodeStateSnapshot,
+  NetworkState,
+  NetworkStateSnapshot,
+  VpnConnectionState,
+  VpnStateSnapshot
 } from '../state/ApplicationState';
+import { ErrorOrigin } from '../state/StructuredError';
 import {
   EngineEvent,
   EnginePhysicalNetworkSnapshot,
@@ -37,6 +68,7 @@ import {
   PlatformVpnBroker,
   PlatformVpnFailureCode,
   PlatformVpnFlushResult,
+  PlatformVpnPhase,
   PlatformVpnSnapshot,
   PlatformRequestCompletionDisposition,
   SecureStorePlatformReply,
@@ -45,6 +77,7 @@ import {
 
 const MAXIMUM_STATE_DIRECTORY_LENGTH: number = 4096;
 const CLEANUP_WAIT_BOUND_MS: number = 1500;
+const EXIT_NODE_CONFIRMATION_TIMEOUT_MS: number = 15000;
 
 export enum ProductionLifecyclePhase {
   New = 'New',
@@ -72,6 +105,10 @@ export enum ProductionCoordinatorResultCode {
   NetworkMonitorFailed = 'NetworkMonitorFailed',
   GenerationMismatch = 'GenerationMismatch',
   LoginFailed = 'LoginFailed',
+  ProfileFailed = 'ProfileFailed',
+  ExitNodeFailed = 'ExitNodeFailed',
+  StatusRefreshFailed = 'StatusRefreshFailed',
+  ConnectFailed = 'ConnectFailed',
   DisconnectFailed = 'DisconnectFailed',
   CleanupFailed = 'CleanupFailed'
 }
@@ -241,6 +278,13 @@ EngineGenerationSource {
   private platformIdleWaiters: Array<() => void> = [];
   private nativeEventCountValue: number = 0;
   private staleEventCountValue: number = 0;
+  private derivedEventSequenceValue: number = 0;
+  private requestedExitNodeIdValue: string = '';
+  private requestedExitNodeLanAccessValue: boolean = false;
+  private exitNodePreferencePendingValue: boolean = false;
+  private exitNodePreferenceDeadlineMsValue: number = 0;
+  private exitNodeConfirmationTimerValue: number = 0;
+  private lastPlatformAxesFingerprintValue: string = '';
   private latestNetworkValue: NetworkSnapshot =
     NetworkSnapshot.offline();
   private networkPropagationGenerationValue: number = 0;
@@ -350,6 +394,7 @@ EngineGenerationSource {
         }
         const previousApplicationGeneration: number =
           this.stateStore.snapshot().engineGeneration;
+        this.clearExitNodePreferenceTracking();
         const loginPromise: Promise<boolean> =
           this.login.startFirstLogin(
             controlUrl,
@@ -364,6 +409,11 @@ EngineGenerationSource {
           return this.recordRejected(
             ProductionCoordinatorResultCode.LoginFailed,
             'Interactive login did not reach a stable application state');
+        }
+        if (!await this.refreshOperationalStateInternal()) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.StatusRefreshFailed,
+            'Interactive login started, but its operational state could not be verified');
         }
         return this.recordApplied(
           'Interactive login is driven by the current engine generation');
@@ -387,6 +437,7 @@ EngineGenerationSource {
         }
         const previousApplicationGeneration: number =
           this.stateStore.snapshot().engineGeneration;
+        this.clearExitNodePreferenceTracking();
         const recovery: Promise<boolean> =
           this.login.recoverAfterRestart(allowDebugLocalHttp);
         this.loginGenerationBoundValue =
@@ -398,6 +449,11 @@ EngineGenerationSource {
           return this.recordRejected(
             ProductionCoordinatorResultCode.LoginFailed,
             'Saved-profile recovery did not reach a stable state');
+        }
+        if (!await this.refreshOperationalStateInternal()) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.StatusRefreshFailed,
+            'The saved profile recovered, but its operational state could not be verified');
         }
         return this.recordApplied(
           'Saved Tailscale profile recovery completed');
@@ -448,6 +504,7 @@ EngineGenerationSource {
             ProductionCoordinatorResultCode.LoginFailed,
             'Interactive login cancellation was not accepted');
         }
+        this.clearExitNodePreferenceTracking();
         return this.recordApplied('Interactive login was cancelled');
       });
   }
@@ -475,6 +532,7 @@ EngineGenerationSource {
         } finally {
           this.vpnBroker.revokeExplicitDisconnect();
         }
+        this.clearExitNodePreferenceTracking();
         const disconnected: PlatformVpnFlushResult =
           await this.vpnBroker.disconnectExplicitly(
             this.generationValue);
@@ -486,8 +544,54 @@ EngineGenerationSource {
             ProductionCoordinatorResultCode.DisconnectFailed,
             'VPN disconnect failed closed');
         }
+        await this.refreshOperationalStateInternal();
         return this.recordApplied(
           'Tailnet packet forwarding was disconnected explicitly');
+      });
+  }
+
+  connectTailnet(): Promise<ProductionCoordinatorResult> {
+    return this.serializeLifecycle(
+      async (): Promise<ProductionCoordinatorResult> => {
+        if (!this.isReadyAndBound()) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.InvalidState,
+            'Tailnet connection requires an active login generation');
+        }
+        let prefs: TailscalePrefsView;
+        try {
+          prefs = await this.backend.prefs();
+        } catch (error) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.ConnectFailed,
+            'The current Tailscale connection preference could not be loaded');
+        }
+        const platform: PlatformVpnSnapshot =
+          this.vpnBroker.snapshot();
+        if (prefs.wantRunning &&
+          platform.phase === PlatformVpnPhase.Running) {
+          if (!await this.refreshOperationalStateInternal()) {
+            return this.recordRejected(
+              ProductionCoordinatorResultCode.StatusRefreshFailed,
+              'The active Tailnet connection could not be verified');
+          }
+          return this.recordNoChange(
+            'Tailnet packet forwarding is already connected');
+        }
+        this.clearExitNodePreferenceTracking();
+        try {
+          await this.backend.setWantRunning(true);
+        } catch (error) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.ConnectFailed,
+            'The backend did not accept the Tailnet connection request');
+        }
+        const refreshed: boolean =
+          await this.refreshOperationalStateInternal();
+        return this.recordApplied(
+          refreshed ?
+            'Tailnet reconnection started with protected route attachment' :
+            'Tailnet reconnection was accepted; operational confirmation is pending');
       });
   }
 
@@ -511,6 +615,7 @@ EngineGenerationSource {
             ProductionCoordinatorResultCode.LoginFailed,
             'Tailscale logout did not complete');
         }
+        this.clearExitNodePreferenceTracking();
         const disconnected: PlatformVpnFlushResult =
           await this.vpnBroker.disconnectExplicitly(
             this.generationValue);
@@ -524,6 +629,156 @@ EngineGenerationSource {
         }
         return this.recordApplied(
           'Tailscale logout and VPN cleanup completed');
+      });
+  }
+
+  listProfiles(): Promise<TailscaleLoginProfileView[]> {
+    return this.serializeLifecycle(
+      async (): Promise<TailscaleLoginProfileView[]> => {
+        if (!this.isReadyAndBound()) {
+          this.recordRejected(
+            ProductionCoordinatorResultCode.InvalidState,
+            'Profile listing requires an active login generation');
+          throw new Error('Profile listing requires a ready engine');
+        }
+        try {
+          return await this.login.listProfiles();
+        } catch (error) {
+          this.recordRejected(
+            ProductionCoordinatorResultCode.ProfileFailed,
+            'Tailscale profiles could not be loaded');
+          throw new Error('Tailscale profiles could not be loaded');
+        }
+      });
+  }
+
+  switchProfile(
+    profileId: string
+  ): Promise<ProductionCoordinatorResult> {
+    return this.serializeLifecycle(
+      async (): Promise<ProductionCoordinatorResult> => {
+        if (!this.isReadyAndBound()) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.InvalidState,
+            'Profile switching requires an active login generation');
+        }
+        if (this.exitNodePreferencePendingValue) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.ProfileFailed,
+            'Wait for the pending Exit Node change or disconnect before switching profiles');
+        }
+        let profileStatus: TailscaleProfileStatusView;
+        try {
+          profileStatus = await this.backend.profileStatus();
+        } catch (error) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.ProfileFailed,
+            'Tailscale profiles could not be loaded');
+        }
+        let found: boolean = false;
+        const profiles: TailscaleLoginProfileView[] =
+          profileStatus.profiles;
+        for (let index: number = 0; index < profiles.length; index += 1) {
+          if (profiles[index].id === profileId) {
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.ProfileFailed,
+            'The selected Tailscale profile does not exist');
+        }
+        if (profileStatus.current.id === profileId) {
+          if (!await this.refreshOperationalStateInternal()) {
+            return this.recordRejected(
+              ProductionCoordinatorResultCode.StatusRefreshFailed,
+              'The active profile state could not be verified');
+          }
+          return this.recordNoChange(
+            'The selected Tailscale profile is already active');
+        }
+        if (this.liveVpnMutationRequiresDisconnect()) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.ProfileFailed,
+            'HarmonyOS API 21 cannot atomically replace live VPN routes; disconnect before switching profiles');
+        }
+        const accepted: boolean =
+          await this.login.switchProfile(profileId, false);
+        this.clearExitNodePreferenceTracking();
+        if (!accepted) {
+          await this.refreshOperationalStateInternal();
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.ProfileFailed,
+            'The selected Tailscale profile could not be activated');
+        }
+        if (!await this.refreshOperationalStateInternal()) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.StatusRefreshFailed,
+            'The profile switched, but its operational state could not be verified');
+        }
+        return this.recordApplied(
+          'The selected Tailscale profile is active');
+      });
+  }
+
+  selectExitNode(
+    stableNodeId: string,
+    allowLanAccess: boolean
+  ): Promise<ProductionCoordinatorResult> {
+    return this.serializeLifecycle(
+      async (): Promise<ProductionCoordinatorResult> => {
+        return this.setExitNodePreferenceInternal(
+          stableNodeId,
+          allowLanAccess);
+      });
+  }
+
+  disableExitNode(): Promise<ProductionCoordinatorResult> {
+    return this.serializeLifecycle(
+      async (): Promise<ProductionCoordinatorResult> => {
+        return this.setExitNodePreferenceInternal('', false);
+      });
+  }
+
+  setExitNodeLanAccess(
+    allowLanAccess: boolean
+  ): Promise<ProductionCoordinatorResult> {
+    return this.serializeLifecycle(
+      async (): Promise<ProductionCoordinatorResult> => {
+        if (!this.isReadyAndBound()) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.InvalidState,
+            'Exit Node LAN access requires an active login generation');
+        }
+        const current: ExitNodeStateSnapshot =
+          this.stateStore.snapshot().exitNode;
+        if (current.selectedNodeId.length === 0) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.ExitNodeFailed,
+            'Select an Exit Node before changing LAN access');
+        }
+        return this.setExitNodePreferenceInternal(
+          current.selectedNodeId,
+          allowLanAccess);
+      });
+  }
+
+  refreshOperationalState(): Promise<ProductionCoordinatorResult> {
+    return this.serializeLifecycle(
+      async (): Promise<ProductionCoordinatorResult> => {
+        if (!this.isReadyAndBound()) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.InvalidState,
+            'Status refresh requires an active login generation');
+        }
+        if (!await this.refreshOperationalStateInternal()) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.StatusRefreshFailed,
+            'Tailscale operational state could not be refreshed');
+        }
+        return this.recordApplied(
+          'Tailscale operational state was refreshed');
       });
   }
 
@@ -571,7 +826,29 @@ EngineGenerationSource {
         }
         this.networkPropagationGenerationValue = generation;
         if (this.loginGenerationBoundValue) {
-          await this.login.observeNetworkAvailable(snapshot.available);
+          const applicationGeneration: number =
+            this.stateStore.snapshot().engineGeneration;
+          this.serializeLifecycle(async (): Promise<void> => {
+            if (!this.operationalContextCurrent(
+              generation,
+              applicationGeneration)) {
+              return;
+            }
+            const observed: boolean =
+              await this.login.observeNetworkAvailable(
+                snapshot.available);
+            if (observed &&
+              this.operationalContextCurrent(
+                generation,
+                applicationGeneration)) {
+              await this.refreshOperationalStateInternal();
+            }
+            this.touch();
+          }).then(
+            (): void => {
+            },
+            (): void => {
+            });
         }
         this.touch();
       },
@@ -599,6 +876,576 @@ EngineGenerationSource {
       generation,
       'Deferred VPN platform work failed');
     return false;
+  }
+
+  private async setExitNodePreferenceInternal(
+    stableNodeId: string,
+    allowLanAccess: boolean
+  ): Promise<ProductionCoordinatorResult> {
+    if (!this.isReadyAndBound()) {
+      return this.recordRejected(
+        ProductionCoordinatorResultCode.InvalidState,
+        'Exit Node changes require an active login generation');
+    }
+
+    let candidates: ExitNodeCandidateSet;
+    let patch: ExitNodePreferencePatch;
+    let prefs: TailscalePrefsView;
+    try {
+      const status: TailscaleStatusView = await this.backend.status();
+      prefs = await this.backend.prefs();
+      candidates = this.exitNodeCandidates(status);
+      patch = stableNodeId.length === 0 ?
+        ExitNodeCandidateSet.deselectionPatch() :
+        candidates.selectionPatch(stableNodeId, allowLanAccess);
+    } catch (error) {
+      return this.recordRejected(
+        ProductionCoordinatorResultCode.ExitNodeFailed,
+        stableNodeId.length === 0 ?
+          'Exit Node disablement could not be prepared' :
+          'The selected Exit Node is unavailable or invalid');
+    }
+
+    const samePendingRequest: boolean =
+      this.exitNodePreferencePendingValue &&
+      patch.ExitNodeID === this.requestedExitNodeIdValue &&
+      patch.ExitNodeAllowLANAccess ===
+        this.requestedExitNodeLanAccessValue;
+    if (this.exitNodePreferencePendingValue &&
+      !samePendingRequest) {
+      return this.recordRejected(
+        ProductionCoordinatorResultCode.ExitNodeFailed,
+        'Another Exit Node change is awaiting protected route confirmation');
+    }
+    if (samePendingRequest ||
+      (patch.ExitNodeID === prefs.exitNodeId &&
+        patch.ExitNodeAllowLANAccess ===
+          prefs.exitNodeAllowLanAccess)) {
+      if (!await this.refreshOperationalStateInternal()) {
+        return this.recordRejected(
+          ProductionCoordinatorResultCode.StatusRefreshFailed,
+          'The current Exit Node state could not be verified');
+      }
+      const existingExitNode: ExitNodeStateSnapshot =
+        this.stateStore.snapshot().exitNode;
+      if ((patch.ExitNodeID.length === 0 &&
+        existingExitNode.state === ExitNodeState.Disabled) ||
+        (patch.ExitNodeID.length > 0 &&
+          (existingExitNode.state === ExitNodeState.Active ||
+            ((!prefs.wantRunning || prefs.loggedOut) &&
+              existingExitNode.state === ExitNodeState.Selecting)) &&
+          existingExitNode.selectedNodeId === patch.ExitNodeID &&
+          existingExitNode.allowLanAccess ===
+            patch.ExitNodeAllowLANAccess)) {
+        return this.recordNoChange(
+          patch.ExitNodeID.length === 0 ?
+            'Exit Node routing is already disabled' :
+            existingExitNode.detail);
+      }
+      return this.recordRejected(
+        ProductionCoordinatorResultCode.ExitNodeFailed,
+        existingExitNode.state === ExitNodeState.Selecting ?
+          'The existing Exit Node change is still awaiting protected route confirmation' :
+          existingExitNode.detail);
+    }
+    if (this.liveVpnMutationRequiresDisconnect()) {
+      return this.recordRejected(
+        ProductionCoordinatorResultCode.ExitNodeFailed,
+        'HarmonyOS API 21 cannot atomically replace live VPN routes; disconnect before changing Exit Node settings');
+    }
+
+    const previousExitNode: ExitNodeStateSnapshot =
+      this.stateStore.snapshot().exitNode;
+    this.cancelExitNodeConfirmationTimer();
+    this.requestedExitNodeIdValue = patch.ExitNodeID;
+    this.requestedExitNodeLanAccessValue =
+      patch.ExitNodeAllowLANAccess;
+    this.exitNodePreferencePendingValue = true;
+    this.exitNodePreferenceDeadlineMsValue =
+      this.clock.nowMs() + EXIT_NODE_CONFIRMATION_TIMEOUT_MS;
+    this.applyDerivedPatch(
+      ApplicationStatePatch.exitNodeOnly(
+        new ExitNodeStateSnapshot(
+          ExitNodeState.Selecting,
+          patch.ExitNodeID,
+          patch.ExitNodeAllowLANAccess,
+          this.vpnBroker.snapshot().defaultRouteActive,
+          false,
+          this.exitNodeCandidateSnapshots(candidates),
+          patch.ExitNodeID.length === 0 ?
+            'Disabling Exit Node routing fail closed' :
+            'Applying protected Exit Node routing',
+          undefined)));
+    this.touch();
+
+    try {
+      await this.backend.setExitNodePreference(
+        patch.ExitNodeID,
+        patch.ExitNodeAllowLANAccess);
+      this.scheduleExitNodeConfirmation(
+        this.generationValue,
+        this.stateStore.snapshot().engineGeneration,
+        this.exitNodePreferenceDeadlineMsValue);
+    } catch (error) {
+      const brokerFailedClosed: boolean =
+        this.vpnBroker.snapshot().phase ===
+          PlatformVpnPhase.FailedClosed ||
+        this.lifecycleValue === ProductionLifecyclePhase.FailedClosed;
+      const authoritativeRefreshed: boolean =
+        !brokerFailedClosed &&
+        await this.refreshOperationalStateInternal();
+      if (!brokerFailedClosed && !authoritativeRefreshed) {
+        this.requestedExitNodeIdValue =
+          previousExitNode.selectedNodeId;
+        this.requestedExitNodeLanAccessValue =
+          previousExitNode.allowLanAccess;
+        this.exitNodePreferencePendingValue = false;
+        this.exitNodePreferenceDeadlineMsValue = 0;
+        this.cancelExitNodeConfirmationTimer();
+        this.applyDerivedPatch(
+          ApplicationStatePatch.exitNodeOnly(previousExitNode));
+      }
+      this.synchronizePlatformAxes();
+      this.touch();
+      return this.recordRejected(
+        ProductionCoordinatorResultCode.ExitNodeFailed,
+        brokerFailedClosed ?
+          'The Exit Node change failed and networking remains fail closed' :
+          (authoritativeRefreshed ?
+            'The Exit Node response failed; current backend state was reloaded without asserting success' :
+            'The Exit Node change was rejected; the previous protected configuration remains active'));
+    }
+
+    if (!await this.refreshOperationalStateInternal()) {
+      return this.recordRejected(
+        ProductionCoordinatorResultCode.ExitNodeFailed,
+        'The Exit Node preference changed, but protected routing could not be verified');
+    }
+    const exitNode: ExitNodeStateSnapshot =
+      this.stateStore.snapshot().exitNode;
+    if (patch.ExitNodeID.length === 0) {
+      if (exitNode.state === ExitNodeState.Selecting) {
+        return this.recordApplied(exitNode.detail);
+      }
+      if (exitNode.state !== ExitNodeState.Disabled) {
+        return this.recordRejected(
+          ProductionCoordinatorResultCode.ExitNodeFailed,
+          'Exit Node disablement is not yet settled; networking remains fail closed');
+      }
+      return this.recordApplied('Exit Node routing is disabled');
+    }
+    if (exitNode.state === ExitNodeState.Selecting) {
+      return this.recordApplied(exitNode.detail);
+    }
+    if (exitNode.state !== ExitNodeState.Active) {
+      return this.recordRejected(
+        ProductionCoordinatorResultCode.ExitNodeFailed,
+        exitNode.detail);
+    }
+    return this.recordApplied(
+      exitNode.dataPlaneHealthy ?
+        'Exit Node routing is active on the protected data plane' :
+        'Exit Node routing has not reached a healthy data plane');
+  }
+
+  private async refreshOperationalStateInternal(): Promise<boolean> {
+    if (!this.isReadyAndBound()) {
+      return false;
+    }
+    const nativeGeneration: number = this.generationValue;
+    const applicationGeneration: number =
+      this.stateStore.snapshot().engineGeneration;
+    try {
+      const loginRefreshed: boolean =
+        await this.login.refreshCurrentState(false);
+      if (!loginRefreshed ||
+        !this.operationalContextCurrent(
+          nativeGeneration,
+          applicationGeneration)) {
+        return false;
+      }
+      const status: TailscaleStatusView = await this.backend.status();
+      if (!this.operationalContextCurrent(
+        nativeGeneration,
+        applicationGeneration)) {
+        return false;
+      }
+      const prefs: TailscalePrefsView = await this.backend.prefs();
+      if (!this.operationalContextCurrent(
+        nativeGeneration,
+        applicationGeneration)) {
+        return false;
+      }
+      this.synchronizePlatformAxes();
+      const candidates: ExitNodeCandidateSet =
+        this.exitNodeCandidates(status);
+      const vpn: PlatformVpnSnapshot = this.vpnBroker.snapshot();
+      if (!this.exitNodePreferencePendingValue) {
+        this.requestedExitNodeIdValue = prefs.exitNodeId;
+        this.requestedExitNodeLanAccessValue =
+          prefs.exitNodeAllowLanAccess;
+      }
+      const selectedCandidate: ExitNodeCandidate | undefined =
+        candidates.find(this.requestedExitNodeIdValue);
+      const backendReady: boolean =
+        status.backendState === TailscaleBackendState.Running &&
+        prefs.wantRunning &&
+        !prefs.loggedOut;
+      const physicalNetworkReady: boolean =
+        this.latestNetworkValue.available &&
+        this.latestNetworkValue.validated &&
+        !this.latestNetworkValue.captivePortal;
+      const platformSettled: boolean =
+        vpn.phase !== PlatformVpnPhase.AwaitingTunAttach &&
+        vpn.phase !== PlatformVpnPhase.AwaitingAtomicReplacement &&
+        this.platformRequestsInFlightValue === 0 &&
+        (!prefs.wantRunning ||
+          prefs.loggedOut ||
+          vpn.phase === PlatformVpnPhase.Running ||
+          vpn.phase === PlatformVpnPhase.FailedClosed);
+      const prefsConfirmed: boolean =
+        prefs.exitNodeId === this.requestedExitNodeIdValue &&
+        prefs.exitNodeAllowLanAccess ===
+          this.requestedExitNodeLanAccessValue;
+      const preferenceConfirmed: boolean =
+        prefsConfirmed &&
+        ((!prefs.wantRunning || prefs.loggedOut) ||
+          status.selectedExitNodeId === this.requestedExitNodeIdValue);
+      const routeConfirmed: boolean =
+        !prefs.wantRunning || prefs.loggedOut ||
+        (this.requestedExitNodeIdValue.length === 0 ?
+          !vpn.defaultRouteActive :
+          vpn.phase === PlatformVpnPhase.Running &&
+            vpn.defaultRouteActive);
+      if (this.exitNodePreferencePendingValue &&
+        preferenceConfirmed &&
+        routeConfirmed &&
+        platformSettled) {
+        this.exitNodePreferencePendingValue = false;
+        this.exitNodePreferenceDeadlineMsValue = 0;
+        this.cancelExitNodeConfirmationTimer();
+      }
+      const confirmationTimedOut: boolean =
+        this.exitNodePreferencePendingValue &&
+        (this.exitNodePreferenceDeadlineMsValue === 0 ||
+          this.clock.nowMs() >=
+            this.exitNodePreferenceDeadlineMsValue);
+      const configurationSettled: boolean =
+        !this.exitNodePreferencePendingValue ||
+        confirmationTimedOut;
+      const pathHealthy: boolean =
+        selectedCandidate !== undefined &&
+        selectedCandidate.online &&
+        selectedCandidate.keyValid &&
+        status.health.length === 0 &&
+        backendReady &&
+        physicalNetworkReady;
+      const dataPlaneHealthy: boolean =
+        vpn.phase === PlatformVpnPhase.Running &&
+        vpn.engineTunAttached &&
+        vpn.defaultRouteActive &&
+        vpn.socketProtectionReady &&
+        pathHealthy;
+      const evidencePreferenceNodeId: string =
+        preferenceConfirmed ?
+          this.requestedExitNodeIdValue :
+          (this.requestedExitNodeIdValue.length === 0 ?
+            'unconfirmed-exit-node' : '');
+      const activation: ExitNodeActivation =
+        (!prefs.wantRunning || prefs.loggedOut) &&
+          preferenceConfirmed ?
+          new ExitNodeActivation(
+            this.requestedExitNodeIdValue.length === 0 ?
+              ExitNodeActivationState.Disabled :
+              ExitNodeActivationState.Selecting,
+            this.requestedExitNodeIdValue,
+            false,
+            this.requestedExitNodeIdValue.length === 0 ?
+              'Exit Node is disabled while disconnected' :
+              'Exit Node preference is saved; reconnect to activate protected routing',
+            ExitNodeRecoveryAction.None) :
+          ExitNodeActivationPolicy.evaluate(
+            candidates,
+            new ExitNodeActivationEvidence(
+              this.requestedExitNodeIdValue,
+              evidencePreferenceNodeId,
+              vpn.phase === PlatformVpnPhase.Running,
+              vpn.defaultRouteActive,
+              vpn.socketProtectionReady,
+              pathHealthy,
+              dataPlaneHealthy,
+              platformSettled && configurationSettled,
+              false));
+      this.applyDerivedPatch(
+        ApplicationStatePatch.exitNodeOnly(
+          new ExitNodeStateSnapshot(
+            TailscaleApplicationCoordinator.exitNodeState(
+              activation.state),
+            activation.selectedNodeId,
+            this.requestedExitNodeLanAccessValue,
+            vpn.defaultRouteActive,
+            dataPlaneHealthy,
+            this.exitNodeCandidateSnapshots(candidates),
+            activation.detail,
+            undefined)));
+      this.touch();
+      return true;
+    } catch (error) {
+      const currentExitNode: ExitNodeStateSnapshot =
+        this.stateStore.snapshot().exitNode;
+      if (this.exitNodePreferencePendingValue &&
+        this.exitNodePreferenceDeadlineMsValue === 0) {
+        this.applyDerivedPatch(
+          ApplicationStatePatch.exitNodeOnly(
+            new ExitNodeStateSnapshot(
+              ExitNodeState.ErrorFailClosed,
+              this.requestedExitNodeIdValue,
+              this.requestedExitNodeLanAccessValue,
+              currentExitNode.defaultRouteApplied,
+              false,
+              currentExitNode.candidates,
+              'Exit Node confirmation timed out and backend state could not be verified',
+              currentExitNode.error)));
+      } else if (currentExitNode.state === ExitNodeState.Active) {
+        this.applyDerivedPatch(
+          ApplicationStatePatch.exitNodeOnly(
+            new ExitNodeStateSnapshot(
+              ExitNodeState.DegradedFailClosed,
+              currentExitNode.selectedNodeId,
+              currentExitNode.allowLanAccess,
+              currentExitNode.defaultRouteApplied,
+              false,
+              currentExitNode.candidates,
+              'Exit Node health could not be refreshed; routing is not asserted healthy',
+              currentExitNode.error)));
+      }
+      this.synchronizePlatformAxes();
+      this.touch();
+      return false;
+    }
+  }
+
+  private exitNodeCandidates(
+    status: TailscaleStatusView
+  ): ExitNodeCandidateSet {
+    const sourceValues: ExitNodeSource[] = [];
+    const views: TailscaleExitNodeCandidateView[] =
+      status.exitNodes;
+    for (let index: number = 0; index < views.length; index += 1) {
+      const view: TailscaleExitNodeCandidateView = views[index];
+      const source: ExitNodeSource = {
+        stableNodeId: view.stableNodeId,
+        displayName: view.displayName,
+        dnsName: view.dnsName,
+        online: view.online,
+        keyValid: view.keyValid,
+        exitNodeCapable: true,
+        suggested: view.suggested,
+        addresses: view.addresses
+      };
+      sourceValues.push(source);
+    }
+    return ExitNodeCandidateSet.fromSources(sourceValues);
+  }
+
+  private exitNodeCandidateSnapshots(
+    candidates: ExitNodeCandidateSet
+  ): ExitNodeCandidateSnapshot[] {
+    const result: ExitNodeCandidateSnapshot[] = [];
+    const values: ExitNodeCandidate[] = candidates.candidates;
+    for (let index: number = 0; index < values.length; index += 1) {
+      const candidate: ExitNodeCandidate = values[index];
+      result.push(new ExitNodeCandidateSnapshot(
+        candidate.stableNodeId,
+        candidate.displayName,
+        candidate.dnsName,
+        candidate.online,
+        candidate.keyValid,
+        candidate.suggested,
+        candidate.addresses));
+    }
+    return result;
+  }
+
+  private synchronizePlatformAxes(): void {
+    if (!this.loginGenerationBoundValue) {
+      this.lastPlatformAxesFingerprintValue = '';
+      return;
+    }
+    const current: ApplicationStateSnapshot = this.stateStore.snapshot();
+    if (current.engineGeneration <= 0 ||
+      current.vpnGeneration <= 0) {
+      return;
+    }
+    const platform: PlatformVpnSnapshot = this.vpnBroker.snapshot();
+    const coordinatorFailedClosed: boolean =
+      this.lifecycleValue === ProductionLifecyclePhase.FailedClosed ||
+      this.failureTeardownRunning;
+    let effectivePlatformPhase: PlatformVpnPhase = platform.phase;
+    if (coordinatorFailedClosed) {
+      effectivePlatformPhase = PlatformVpnPhase.FailedClosed;
+    } else if (this.lifecycleValue === ProductionLifecyclePhase.Stopping) {
+      effectivePlatformPhase = PlatformVpnPhase.DisconnectPending;
+    } else if (this.lifecycleValue === ProductionLifecyclePhase.Stopped) {
+      effectivePlatformPhase = PlatformVpnPhase.Unprepared;
+    }
+    let vpnState: VpnConnectionState;
+    switch (effectivePlatformPhase) {
+      case PlatformVpnPhase.AwaitingTunAttach:
+        vpnState = VpnConnectionState.Starting;
+        break;
+      case PlatformVpnPhase.Running:
+        vpnState = VpnConnectionState.Running;
+        break;
+      case PlatformVpnPhase.AwaitingAtomicReplacement:
+        vpnState = VpnConnectionState.Reconfiguring;
+        break;
+      case PlatformVpnPhase.DisconnectPending:
+        vpnState = VpnConnectionState.Stopping;
+        break;
+      case PlatformVpnPhase.FailedClosed:
+        vpnState = VpnConnectionState.ErrorFailClosed;
+        break;
+      default:
+        vpnState = VpnConnectionState.Stopped;
+        break;
+    }
+    const authorizationGranted: boolean =
+      platform.tunFd >= 0;
+    const failClosed: boolean =
+      coordinatorFailedClosed ||
+      platform.phase === PlatformVpnPhase.AwaitingTunAttach ||
+      platform.phase === PlatformVpnPhase.AwaitingAtomicReplacement ||
+      platform.phase === PlatformVpnPhase.FailedClosed;
+    const vpn: VpnStateSnapshot = new VpnStateSnapshot(
+      vpnState,
+      current.vpnGeneration,
+      authorizationGranted,
+      coordinatorFailedClosed ? false : platform.engineTunAttached,
+      coordinatorFailedClosed ? false : platform.socketProtectionReady,
+      failClosed,
+      coordinatorFailedClosed ? this.detailValue : platform.detail,
+        undefined);
+    let engine: EngineStateSnapshot | undefined = undefined;
+    if (coordinatorFailedClosed) {
+      engine = new EngineStateSnapshot(
+        EngineState.Error,
+        current.engineGeneration,
+        false,
+        this.detailValue,
+        undefined);
+    } else if (this.lifecycleValue === ProductionLifecyclePhase.Stopping) {
+      engine = new EngineStateSnapshot(
+        EngineState.Stopping,
+        current.engineGeneration,
+        false,
+        this.detailValue,
+        undefined);
+    } else if (this.lifecycleValue === ProductionLifecyclePhase.Stopped) {
+      engine = new EngineStateSnapshot(
+        EngineState.Stopped,
+        current.engineGeneration,
+        false,
+        this.detailValue,
+        undefined);
+    }
+
+    let networkState: NetworkState = NetworkState.Offline;
+    if (this.latestNetworkValue.available) {
+      networkState = this.latestNetworkValue.validated ?
+        NetworkState.Available : NetworkState.Degraded;
+    }
+    const network: NetworkStateSnapshot =
+      new NetworkStateSnapshot(
+        networkState,
+        this.latestNetworkValue.bearer,
+        this.latestNetworkValue.ipv4Available,
+        this.latestNetworkValue.ipv6Available,
+        this.latestNetworkValue.metered,
+        this.latestNetworkValue.captivePortal,
+        this.latestNetworkValue.available ?
+          (this.latestNetworkValue.validated ?
+            'Physical Internet network is available' :
+            'Physical network is present but not validated') :
+          'No physical Internet network is available',
+        undefined);
+    const fingerprint: string = [
+      this.lifecycleValue,
+      platform.phase,
+      platform.generation.toString(),
+      platform.tunFd.toString(),
+      platform.engineTunAttached.toString(),
+      platform.defaultRouteActive.toString(),
+      platform.socketProtectionReady.toString(),
+      platform.liveReplacementSupported.toString(),
+      this.latestNetworkValue.available.toString(),
+      this.latestNetworkValue.validated.toString(),
+      this.latestNetworkValue.bearer,
+      this.latestNetworkValue.ipv4Available.toString(),
+      this.latestNetworkValue.ipv6Available.toString(),
+      this.latestNetworkValue.metered.toString(),
+      this.latestNetworkValue.captivePortal.toString(),
+      current.engineGeneration.toString(),
+      current.vpnGeneration.toString(),
+      engine === undefined ?
+        current.engine.state : engine.state,
+      engine === undefined ?
+        current.engine.platformReady.toString() :
+        engine.platformReady.toString(),
+      coordinatorFailedClosed ||
+        this.lifecycleValue === ProductionLifecyclePhase.Stopping ||
+        this.lifecycleValue === ProductionLifecyclePhase.Stopped ?
+        this.detailValue : ''
+    ].join('|');
+    if (fingerprint === this.lastPlatformAxesFingerprintValue) {
+      return;
+    }
+    this.lastPlatformAxesFingerprintValue = fingerprint;
+    this.applyDerivedPatch(
+      new ApplicationStatePatch(
+        engine,
+        undefined,
+        vpn,
+        undefined,
+        network,
+        undefined,
+        undefined,
+        undefined));
+  }
+
+  private applyDerivedPatch(patch: ApplicationStatePatch): void {
+    const current: ApplicationStateSnapshot = this.stateStore.snapshot();
+    if (current.engineGeneration <= 0) {
+      return;
+    }
+    this.derivedEventSequenceValue += 1;
+    this.stateStore.applyEngineEvent(
+      new AsyncOperationContext(
+        current.engineGeneration,
+        current.vpnGeneration,
+        'platform-state-' +
+          this.derivedEventSequenceValue.toString(),
+        false,
+        this.clock.nowMs(),
+        ErrorOrigin.Platform),
+      patch);
+  }
+
+  private static exitNodeState(
+    state: ExitNodeActivationState
+  ): ExitNodeState {
+    switch (state) {
+      case ExitNodeActivationState.Selecting:
+        return ExitNodeState.Selecting;
+      case ExitNodeActivationState.Active:
+        return ExitNodeState.Active;
+      case ExitNodeActivationState.DegradedFailClosed:
+        return ExitNodeState.DegradedFailClosed;
+      case ExitNodeActivationState.ErrorFailClosed:
+        return ExitNodeState.ErrorFailClosed;
+      default:
+        return ExitNodeState.Disabled;
+    }
   }
 
   private async initializeInternal(
@@ -771,7 +1618,6 @@ EngineGenerationSource {
     if (event.type === 'log') {
       // Native log text is intentionally not copied into application state.
       // It may contain user or control-plane metadata even after Go redaction.
-      this.touch();
       return;
     }
     if (!this.loginGenerationBoundValue ||
@@ -794,10 +1640,28 @@ EngineGenerationSource {
           payload.length === 0) {
           return;
         }
-        await this.login.handleNotification(
-          payload,
-          this.foregroundValue);
-        this.touch();
+        this.serializeLifecycle(async (): Promise<void> => {
+          if (!this.operationalContextCurrent(
+            generation,
+            applicationGeneration)) {
+            return;
+          }
+          const handled: boolean =
+            await this.login.handleNotification(
+              payload,
+              this.foregroundValue);
+          if (handled &&
+            this.operationalContextCurrent(
+              generation,
+              applicationGeneration)) {
+            await this.refreshOperationalStateInternal();
+          }
+          this.touch();
+        }).then(
+          (): void => {
+          },
+          (): void => {
+          });
       },
       async (): Promise<void> => {
       });
@@ -1051,6 +1915,7 @@ EngineGenerationSource {
     }
     const generation: number = this.generationValue;
     this.lifecycleValue = ProductionLifecyclePhase.Stopping;
+    this.clearExitNodePreferenceTracking();
     this.teardownRequested = true;
     this.platformRequestsEnabled = false;
     this.detailValue =
@@ -1191,10 +2056,17 @@ EngineGenerationSource {
 
   private clearStoppedState(): void {
     this.lifecycleValue = ProductionLifecyclePhase.Stopped;
+    this.detailValue = 'Production engine and VPN are stopped';
+    this.synchronizePlatformAxes();
     this.generationValue = 0;
     this.platformReadyValue = false;
     this.notificationWatchValue = false;
     this.loginGenerationBoundValue = false;
+    this.requestedExitNodeIdValue = '';
+    this.requestedExitNodeLanAccessValue = false;
+    this.exitNodePreferencePendingValue = false;
+    this.exitNodePreferenceDeadlineMsValue = 0;
+    this.lastPlatformAxesFingerprintValue = '';
     this.platformRequestsEnabled = false;
     this.failureTeardownRunning = false;
     this.resetCleanupTracking();
@@ -1281,7 +2153,6 @@ EngineGenerationSource {
           this.engineDestroyedConfirmed = true;
           this.platformReadyValue = false;
           this.engineDestroyPromise = undefined;
-          this.loginGenerationBoundValue = false;
           this.touch();
           return true;
         },
@@ -1438,6 +2309,72 @@ EngineGenerationSource {
       this.loginGenerationBoundValue;
   }
 
+  private operationalContextCurrent(
+    nativeGeneration: number,
+    applicationGeneration: number
+  ): boolean {
+    return this.isReadyAndBound() &&
+      nativeGeneration > 0 &&
+      nativeGeneration === this.generationValue &&
+      applicationGeneration > 0 &&
+      applicationGeneration ===
+        this.stateStore.snapshot().engineGeneration &&
+      this.vpnBroker.snapshot().generation === nativeGeneration;
+  }
+
+  private liveVpnMutationRequiresDisconnect(): boolean {
+    const platform: PlatformVpnSnapshot =
+      this.vpnBroker.snapshot();
+    return platform.phase === PlatformVpnPhase.Running &&
+      !platform.liveReplacementSupported;
+  }
+
+  private scheduleExitNodeConfirmation(
+    nativeGeneration: number,
+    applicationGeneration: number,
+    deadlineMs: number
+  ): void {
+    this.cancelExitNodeConfirmationTimer();
+    const delayMs: number =
+      Math.max(0, deadlineMs - this.clock.nowMs());
+    this.exitNodeConfirmationTimerValue =
+      setTimeout((): void => {
+        this.exitNodeConfirmationTimerValue = 0;
+        this.serializeLifecycle(async (): Promise<void> => {
+          if (!this.exitNodePreferencePendingValue ||
+            this.exitNodePreferenceDeadlineMsValue !== deadlineMs ||
+            !this.operationalContextCurrent(
+              nativeGeneration,
+              applicationGeneration)) {
+            return;
+          }
+          this.exitNodePreferenceDeadlineMsValue = 0;
+          await this.refreshOperationalStateInternal();
+          this.touch();
+        }).then(
+          (): void => {
+          },
+          (): void => {
+          });
+      }, delayMs);
+  }
+
+  private cancelExitNodeConfirmationTimer(): void {
+    if (this.exitNodeConfirmationTimerValue === 0) {
+      return;
+    }
+    clearTimeout(this.exitNodeConfirmationTimerValue);
+    this.exitNodeConfirmationTimerValue = 0;
+  }
+
+  private clearExitNodePreferenceTracking(): void {
+    this.cancelExitNodeConfirmationTimer();
+    this.requestedExitNodeIdValue = '';
+    this.requestedExitNodeLanAccessValue = false;
+    this.exitNodePreferencePendingValue = false;
+    this.exitNodePreferenceDeadlineMsValue = 0;
+  }
+
   private recordApplied(detail: string): ProductionCoordinatorResult {
     this.lastResultCodeValue =
       ProductionCoordinatorResultCode.Applied;
@@ -1465,6 +2402,7 @@ EngineGenerationSource {
   }
 
   private touch(): void {
+    this.synchronizePlatformAxes();
     this.revisionValue += 1;
     this.emitSnapshot();
   }

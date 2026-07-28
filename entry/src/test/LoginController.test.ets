@@ -188,6 +188,9 @@ function makeStatus(state: TailscaleBackendState, haveNodeKey: boolean,
       state === TailscaleBackendState.Running,
       expired,
       expired ? '2026-01-01T00:00:00Z' : '',
+      '',
+      '',
+      '',
       false,
       false,
       ['100.64.0.1']);
@@ -402,6 +405,25 @@ export default function loginControllerTest(): void {
           .assertEqual('b002');
         expect(fixture.backend.calls.includes('switch:b002')).assertTrue();
         expect(fixture.backend.calls.includes('login-interactive')).assertFalse();
+      });
+
+    it('validatesAProfileControlServerBeforeBackendActivation',
+      0, async () => {
+        const fixture: ControllerFixture = new ControllerFixture();
+        const alice: TailscaleLoginProfileView =
+          makeProfile('a001', 'Alice', DEFAULT_TAILSCALE_CONTROL_URL);
+        const unsafe: TailscaleLoginProfileView =
+          makeProfile('b002', 'Bob', 'http://control.example.test');
+        fixture.backend.profileStatusValue =
+          new TailscaleProfileStatusView(alice, [alice, unsafe]);
+        fixture.backend.statusValue =
+          makeStatus(TailscaleBackendState.Running, true);
+        await fixture.controller.recoverAfterRestart();
+
+        expect(await fixture.controller.switchProfile('b002')).assertFalse();
+        expect(fixture.backend.calls.includes('switch:b002')).assertFalse();
+        expect(fixture.controller.snapshot().authentication.state)
+          .assertEqual(AuthenticationState.Error);
       });
 
     it('rejectsStaleAndMalformedEventsBeforeOpeningBrowser',

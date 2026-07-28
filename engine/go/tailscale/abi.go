@@ -224,8 +224,8 @@ func ts_engine_network_changed(handle *C.ts_engine) (result C.ts_result) {
 	return C.ts_result(state.networkChanged(nil))
 }
 
-//export ts_engine_network_changed_v2
-func ts_engine_network_changed_v2(
+//export ts_engine_network_changed_v2_go
+func ts_engine_network_changed_v2_go(
 	handle *C.ts_engine,
 	snapshotJSON *C.uint8_t,
 	snapshotLength C.size_t,

@@ -349,6 +349,14 @@ export class ExitNodeActivationPolicy {
     if (evidence.requestedNodeId.length === 0) {
       if (evidence.preferenceNodeId.length > 0 ||
         evidence.defaultRouteApplied) {
+        if (!evidence.configurationSettled) {
+          return new ExitNodeActivation(
+            ExitNodeActivationState.Selecting,
+            '',
+            false,
+            'Waiting for protected Exit Node routes to be removed',
+            ExitNodeRecoveryAction.None);
+        }
         return ExitNodeActivationPolicy.failed(
           ExitNodeActivationState.ErrorFailClosed,
           '',

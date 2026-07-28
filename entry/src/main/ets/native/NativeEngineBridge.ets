@@ -51,10 +51,20 @@ export interface LocalApiRequest {
   timeoutMs: number;
 }
 
-export interface LocalApiResponse {
-  statusCode: number;
-  contentType: string;
-  body: Uint8Array;
+export class LocalApiResponse {
+  readonly statusCode: number;
+  readonly contentType: string;
+  readonly body: Uint8Array;
+
+  constructor(
+    statusCode: number,
+    contentType: string,
+    body: Uint8Array
+  ) {
+    this.statusCode = statusCode;
+    this.contentType = contentType;
+    this.body = body;
+  }
 }
 
 export interface EnginePhysicalNetworkSnapshot {
@@ -87,12 +97,6 @@ interface RawPlatformRequest {
   value?: Uint8Array;
   routerConfig?: Uint8Array;
   dnsConfig?: Uint8Array;
-}
-
-interface RawLocalApiResponse {
-  statusCode: number;
-  contentType: string;
-  body: Uint8Array;
 }
 
 export type EngineEventHandler = (event: EngineEvent) => void;
@@ -147,18 +151,17 @@ export class NativeEngineBridge {
     generation: number,
     request: LocalApiRequest
   ): Promise<LocalApiResponse> {
-    const response: RawLocalApiResponse = await nativeEngine.engineLocalApi(
+    const response = await nativeEngine.engineLocalApi(
       generation,
       request.method,
       request.path,
       NativeEngineBridge.copyBytes(request.body),
       request.timeoutMs
     );
-    return {
-      statusCode: response.statusCode,
-      contentType: response.contentType,
-      body: NativeEngineBridge.copyBytes(response.body)
-    };
+    return new LocalApiResponse(
+      response.statusCode,
+      response.contentType,
+      NativeEngineBridge.copyBytes(response.body));
   }
 
   static watchNotifications(

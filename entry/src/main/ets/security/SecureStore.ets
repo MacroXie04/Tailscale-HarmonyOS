@@ -740,7 +740,7 @@ class HuksAesGcm implements SecureStateAead {
     return [
       {
         tag: huks.HuksTag.HUKS_TAG_ALGORITHM,
-        value: huks.HuksCryptoAlg.HUKS_ALG_AES
+        value: huks.HuksKeyAlg.HUKS_ALG_AES
       },
       {
         tag: huks.HuksTag.HUKS_TAG_PURPOSE,
@@ -775,7 +775,7 @@ class HuksAesGcm implements SecureStateAead {
     return [
       {
         tag: huks.HuksTag.HUKS_TAG_ALGORITHM,
-        value: huks.HuksCryptoAlg.HUKS_ALG_AES
+        value: huks.HuksKeyAlg.HUKS_ALG_AES
       },
       {
         tag: huks.HuksTag.HUKS_TAG_PURPOSE,

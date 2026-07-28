@@ -34,6 +34,7 @@ import {
   PlatformVpnBroker,
   PlatformVpnFailureCode,
   PlatformVpnFlushResult,
+  PlatformVpnPhase,
   SecureStorePlatformReply,
   SecureStorePlatformService
 } from '../main/ets/integration/PlatformVpnBroker';
@@ -42,6 +43,10 @@ import {
   ProductionLifecyclePhase,
   TailscaleApplicationCoordinator
 } from '../main/ets/integration/TailscaleApplicationCoordinator';
+import {
+  AuthenticationState,
+  EngineState
+} from '../main/ets/state/ApplicationState';
 import {
   VpnConnectionAdapter,
   VpnConnectionProvider
@@ -107,6 +112,7 @@ class RecordingConnection implements VpnConnectionAdapter {
 }
 
 class RecordingConnectionBehavior {
+  failAllocate: boolean = false;
   failProtect: boolean = false;
   failDestroyAttempts: number = 0;
   createGate: Promise<void> | undefined = undefined;
@@ -128,6 +134,9 @@ class RecordingConnectionProvider implements VpnConnectionProvider {
 
   createConnection(): VpnConnectionAdapter {
     this.events.push('vpn:allocate');
+    if (this.behavior.failAllocate) {
+      throw new Error('synthetic VPN provider failure');
+    }
     const connection: RecordingConnection =
       new RecordingConnection(
         this.events,
@@ -211,6 +220,11 @@ class PlatformReply {
     this.code = code;
     this.value = value;
   }
+}
+
+interface WantRunningWire {
+  WantRunning?: boolean;
+  WantRunningSet?: boolean;
 }
 
 class RecordingEngine implements ProductionEngineBridge {
@@ -492,6 +506,88 @@ class RecordingEngine implements ProductionEngineBridge {
   }
 }
 
+class ProfileAwareRecordingEngine extends RecordingEngine {
+  readonly localApiRequests: string[] = [];
+  private wantRunningValue: boolean = true;
+
+  async localApi(
+    generation: number,
+    method: string,
+    path: string,
+    body: Uint8Array,
+    timeoutMs: number
+  ): Promise<EngineLocalApiResponse> {
+    this.events.push('engine:localapi');
+    this.localApiRequests.push(method + ':' + path);
+    if (path === '/localapi/v0/start') {
+      return {
+        statusCode: 204,
+        contentType: '',
+        body: new Uint8Array(0)
+      };
+    }
+    if (path === '/localapi/v0/status') {
+      return ProfileAwareRecordingEngine.jsonResponse(
+        '{"BackendState":"' +
+          (this.wantRunningValue ? 'Running' : 'Stopped') +
+          '","HaveNodeKey":true,' +
+          '"TailscaleIPs":["100.64.0.1"],"Health":[],"Peer":{}}');
+    }
+    if (path === '/localapi/v0/prefs') {
+      if (method === 'PATCH' && body.length > 0) {
+        const masked: WantRunningWire = JSON.parse(
+          new TextDecoder().decode(body));
+        if (masked.WantRunningSet === true) {
+          this.wantRunningValue =
+            masked.WantRunning === true;
+          if (this.wantRunningValue) {
+            await this.requestActiveReconfigure(generation);
+          }
+        }
+      }
+      return ProfileAwareRecordingEngine.jsonResponse(
+        '{"ControlURL":"https://controlplane.tailscale.com",' +
+          '"WantRunning":' + this.wantRunningValue.toString() +
+          ',"LoggedOut":false,"CorpDNS":true,' +
+          '"ExitNodeID":"","ExitNodeAllowLANAccess":false}');
+    }
+    if (path === '/localapi/v0/profiles/current') {
+      return ProfileAwareRecordingEngine.jsonResponse(
+        ProfileAwareRecordingEngine.profileJson('a001', 'Alice'));
+    }
+    if (path === '/localapi/v0/profiles/') {
+      return ProfileAwareRecordingEngine.jsonResponse(
+        '[' +
+          ProfileAwareRecordingEngine.profileJson('a001', 'Alice') +
+          ',' +
+          ProfileAwareRecordingEngine.profileJson('b002', 'Bob') +
+          ']');
+    }
+    return {
+      statusCode: 204,
+      contentType: '',
+      body: new Uint8Array(0)
+    };
+  }
+
+  private static jsonResponse(value: string): EngineLocalApiResponse {
+    return {
+      statusCode: 200,
+      contentType: 'application/json; charset=utf-8',
+      body: new TextEncoder().encode(value)
+    };
+  }
+
+  private static profileJson(id: string, name: string): string {
+    return '{"ID":"' + id + '","Name":"' + name + '",' +
+      '"NetworkProfile":{"DomainName":"example.ts.net"},' +
+      '"UserProfile":{"ID":1,"LoginName":"' +
+      name.toLowerCase() + '@example.com"},' +
+      '"NodeID":"node-' + id + '",' +
+      '"ControlURL":"https://controlplane.tailscale.com"}';
+  }
+}
+
 class RecordingNetworkMonitor implements ProductionNetworkMonitor {
   private readonly events: Array<string>;
   private readonly sink: NetworkChangeSink;
@@ -709,6 +805,111 @@ export default function productionIntegrationTest(): void {
           .assertLess(events.indexOf('engine:watch:true'));
         expect(events.indexOf('engine:watch:true'))
           .assertLess(events.indexOf('network:start'));
+      });
+
+    it('doesNotClaimVpnAuthorizationWhenProviderFailsBeforeTun',
+      0, async () => {
+        const events: Array<string> = [];
+        const behavior: RecordingConnectionBehavior =
+          new RecordingConnectionBehavior();
+        behavior.failAllocate = true;
+        const engine: RecordingEngine = new RecordingEngine(events);
+        const coordinator: TailscaleApplicationCoordinator =
+          new TailscaleApplicationCoordinator(
+            engine,
+            new PlatformVpnBroker(
+              new RecordingConnectionProvider(events, behavior),
+              engine),
+            new SecureStorePlatformService(
+              new InMemorySecureStore()),
+            new RecordingNetworkFactory(events),
+            new AuthBrowserLauncher(
+              new RecordingLinkOpener(events)),
+            new FixedClock());
+
+        expect((await coordinator.initialize('/private/state')).accepted)
+          .assertFalse();
+        expect(coordinator.snapshot().lifecycle)
+          .assertEqual(ProductionLifecyclePhase.FailedClosed);
+        expect(coordinator.snapshot().vpn.tunFd).assertEqual(-1);
+        expect(coordinator.snapshot().application.vpn.authorizationGranted)
+          .assertFalse();
+      });
+
+    it('rejectsApi21ProfileMutationBeforeLocalApiActivation',
+      0, async () => {
+        const events: Array<string> = [];
+        const engine: ProfileAwareRecordingEngine =
+          new ProfileAwareRecordingEngine(events);
+        engine.emitInitialPlatformRequests = true;
+        const coordinator: TailscaleApplicationCoordinator =
+          new TailscaleApplicationCoordinator(
+            engine,
+            new PlatformVpnBroker(
+              new RecordingConnectionProvider(events),
+              engine),
+            new SecureStorePlatformService(
+              new InMemorySecureStore()),
+            new RecordingNetworkFactory(events),
+            new AuthBrowserLauncher(
+              new RecordingLinkOpener(events)),
+            new FixedClock());
+
+        expect((await coordinator.initialize('/private/state')).accepted)
+          .assertTrue();
+        expect((await coordinator.recoverSavedProfile()).accepted)
+          .assertTrue();
+        const switched: ProductionCoordinatorResult =
+          await coordinator.switchProfile('b002');
+
+        expect(switched.accepted).assertFalse();
+        expect(switched.detail).assertContain('disconnect');
+        expect(engine.localApiRequests.includes(
+          'POST:/localapi/v0/profiles/b002')).assertFalse();
+        expect((await coordinator.stop()).accepted).assertTrue();
+        expect(coordinator.snapshot().application.engine.state)
+          .assertEqual(EngineState.Stopped);
+      });
+
+    it('reconnectsAfterAnExplicitApi21Disconnect',
+      0, async () => {
+        const events: Array<string> = [];
+        const engine: ProfileAwareRecordingEngine =
+          new ProfileAwareRecordingEngine(events);
+        engine.emitInitialPlatformRequests = true;
+        const broker: PlatformVpnBroker =
+          new PlatformVpnBroker(
+            new RecordingConnectionProvider(events),
+            engine);
+        const coordinator: TailscaleApplicationCoordinator =
+          new TailscaleApplicationCoordinator(
+            engine,
+            broker,
+            new SecureStorePlatformService(
+              new InMemorySecureStore()),
+            new RecordingNetworkFactory(events),
+            new AuthBrowserLauncher(
+              new RecordingLinkOpener(events)),
+            new FixedClock());
+
+        expect((await coordinator.initialize('/private/state')).accepted)
+          .assertTrue();
+        expect((await coordinator.recoverSavedProfile()).accepted)
+          .assertTrue();
+        expect((await coordinator.disconnectTailnet()).accepted)
+          .assertTrue();
+        expect(broker.snapshot().phase)
+          .assertEqual(PlatformVpnPhase.ProtectionReady);
+        expect(coordinator.snapshot().application.authentication.state)
+          .assertEqual(AuthenticationState.Connecting);
+
+        expect((await coordinator.connectTailnet()).accepted)
+          .assertTrue();
+        expect(broker.snapshot().phase)
+          .assertEqual(PlatformVpnPhase.Running);
+        expect(coordinator.snapshot().application.authentication.state)
+          .assertEqual(AuthenticationState.Running);
+        await coordinator.stop();
       });
 
     it('flushesAVpnReconfigureFromABackgroundGoCallback',

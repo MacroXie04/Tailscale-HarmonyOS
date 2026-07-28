@@ -17,7 +17,9 @@ func TestCallbackStateStoreUsesDeleteOnlyForNilValue(t *testing.T) {
 	callbacks := &platformCallbacks{
 		testSecureSetSink: func(key string, value []byte) int32 {
 			setKeys = append(setKeys, key)
-			setValues = append(setValues, append([]byte(nil), value...))
+			valueCopy := make([]byte, len(value))
+			copy(valueCopy, value)
+			setValues = append(setValues, valueCopy)
 			return resultOK
 		},
 		testSecureDeleteSink: func(key string) int32 {

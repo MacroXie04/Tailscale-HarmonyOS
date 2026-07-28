@@ -61,9 +61,19 @@ interface StartOptionsWire {
   UpdatePrefs: StartPrefsWire;
 }
 
+class ResumeOptionsWire {
+}
+
 interface WantRunningPrefsWire {
   WantRunning: boolean;
   WantRunningSet: boolean;
+}
+
+interface ExitNodePrefsWire {
+  ExitNodeID: string;
+  ExitNodeIDSet: boolean;
+  ExitNodeAllowLANAccess: boolean;
+  ExitNodeAllowLANAccessSet: boolean;
 }
 
 export class TailscaleLocalApiClient implements LoginBackend {
@@ -128,7 +138,7 @@ export class TailscaleLocalApiClient implements LoginBackend {
   }
 
   async resumeBackend(): Promise<void> {
-    const options: Object = {};
+    const options: ResumeOptionsWire = new ResumeOptionsWire();
     await this.execute(
       LocalApiMethod.Post,
       LOCAL_API_START_PATH,
@@ -141,6 +151,35 @@ export class TailscaleLocalApiClient implements LoginBackend {
     const maskedPrefs: WantRunningPrefsWire = {
       WantRunning: wantRunning,
       WantRunningSet: true
+    };
+    const response: LocalApiResponse = await this.execute(
+      LocalApiMethod.Patch,
+      LOCAL_API_PREFS_PATH,
+      LocalApiCodec.encodeJson(maskedPrefs, this.clock.nowMs()),
+      200);
+    LocalApiCodec.requireJsonContentType(response, this.clock.nowMs());
+    return LocalApiModelDecoder.prefs(response.body, this.clock.nowMs());
+  }
+
+  async setExitNodePreference(
+    stableNodeId: string,
+    allowLanAccess: boolean
+  ): Promise<TailscalePrefsView> {
+    if (stableNodeId.length > 128 ||
+      (stableNodeId.length > 0 && !/^[!-~]+$/.test(stableNodeId))) {
+      throw LocalApiCodec.error(
+        LocalApiErrorCode.InvalidRequest,
+        'The selected Exit Node is invalid.',
+        ErrorCategory.ExitNode,
+        ErrorOrigin.ArkTS,
+        'Exit Node stable ID failed validation',
+        this.clock.nowMs());
+    }
+    const maskedPrefs: ExitNodePrefsWire = {
+      ExitNodeID: stableNodeId,
+      ExitNodeIDSet: true,
+      ExitNodeAllowLANAccess: allowLanAccess,
+      ExitNodeAllowLANAccessSet: true
     };
     const response: LocalApiResponse = await this.execute(
       LocalApiMethod.Patch,

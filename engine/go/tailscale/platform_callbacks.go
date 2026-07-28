@@ -288,8 +288,10 @@ func (store *callbackStateStore) WriteState(key ipn.StateKey, value []byte) erro
 	}
 
 	if store.callbacks.testSecureSetSink != nil {
+		valueCopy := make([]byte, len(value))
+		copy(valueCopy, value)
 		result := store.callbacks.testSecureSetSink(
-			keyText, append([]byte(nil), value...))
+			keyText, valueCopy)
 		if result != int32(C.TS_RESULT_OK) {
 			return &platformError{result: result, op: "secure state write"}
 		}

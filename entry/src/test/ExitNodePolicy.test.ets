@@ -165,6 +165,42 @@ export default function exitNodePolicyTest(): void {
       expect(active.detail).assertContain('not yet verified');
     });
 
+    it('keepsExitNodeDisablementPendingUntilRoutesAreRemoved', 0, () => {
+      const pending: ExitNodeActivation =
+        ExitNodeActivationPolicy.evaluate(
+          ExitNodeCandidateSet.fromSources([]),
+          new ExitNodeActivationEvidence(
+            '',
+            'node-stable-a',
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false));
+      expect(pending.state)
+        .assertEqual(ExitNodeActivationState.Selecting);
+      expect(pending.recoveryAction)
+        .assertEqual(ExitNodeRecoveryAction.None);
+
+      const timedOut: ExitNodeActivation =
+        ExitNodeActivationPolicy.evaluate(
+          ExitNodeCandidateSet.fromSources([]),
+          new ExitNodeActivationEvidence(
+            '',
+            'node-stable-a',
+            true,
+            true,
+            true,
+            true,
+            false,
+            true,
+            false));
+      expect(timedOut.state)
+        .assertEqual(ExitNodeActivationState.ErrorFailClosed);
+    });
+
     it('failsClosedWhenSelectedNodeDisappearsOrBecomesUnavailable', 0, () => {
       const missing: ExitNodeCandidateSet =
         ExitNodeCandidateSet.fromSources([]);

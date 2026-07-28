@@ -35,6 +35,10 @@ extern ts_result ts_engine_localapi_v1_go(
     ts_engine *engine,
     ts_localapi_request *request,
     ts_localapi_response *response);
+extern ts_result ts_engine_network_changed_v2_go(
+    ts_engine *engine,
+    uint8_t *snapshot_json,
+    size_t snapshot_json_length);
 
 const char *ts_engine_mode(void)
 {
@@ -90,6 +94,17 @@ ts_result ts_engine_localapi_v1(
 {
     return ts_engine_localapi_v1_go(
         engine, (ts_localapi_request *)request, response);
+}
+
+ts_result ts_engine_network_changed_v2(
+    ts_engine *engine,
+    const uint8_t *snapshot_json,
+    size_t snapshot_json_length)
+{
+    return ts_engine_network_changed_v2_go(
+        engine,
+        (uint8_t *)snapshot_json,
+        snapshot_json_length);
 }
 
 ts_engine *ts_harmony_handle_alloc(uint64_t id)

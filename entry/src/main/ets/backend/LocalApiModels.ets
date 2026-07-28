@@ -28,12 +28,16 @@ export class TailscalePeerView {
   readonly active: boolean;
   readonly expired: boolean;
   readonly keyExpiry: string;
+  readonly currentEndpoint: string;
+  readonly relayRegion: string;
+  readonly lastSeen: string;
   readonly exitNode: boolean;
   readonly exitNodeOption: boolean;
   private readonly addressItems: string[];
 
   constructor(stableNodeId: string, hostName: string, dnsName: string,
     online: boolean, active: boolean, expired: boolean, keyExpiry: string,
+    currentEndpoint: string, relayRegion: string, lastSeen: string,
     exitNode: boolean, exitNodeOption: boolean, addresses: string[]) {
     this.stableNodeId = stableNodeId;
     this.hostName = hostName;
@@ -42,6 +46,9 @@ export class TailscalePeerView {
     this.active = active;
     this.expired = expired;
     this.keyExpiry = keyExpiry;
+    this.currentEndpoint = currentEndpoint;
+    this.relayRegion = relayRegion;
+    this.lastSeen = lastSeen;
     this.exitNode = exitNode;
     this.exitNodeOption = exitNodeOption;
     this.addressItems = addresses.slice();
@@ -269,6 +276,9 @@ interface PeerStatusWire {
   Active?: boolean;
   Expired?: boolean;
   KeyExpiry?: string;
+  CurAddr?: string;
+  Relay?: string;
+  LastSeen?: string;
   ExitNode?: boolean;
   ExitNodeOption?: boolean;
   TailscaleIPs?: string[];
@@ -560,6 +570,12 @@ export class LocalApiModelDecoder {
         wire.Expired, 'Peer.Expired', occurredAtMs, false),
       LocalApiModelDecoder.optionalString(
         wire.KeyExpiry, 'Peer.KeyExpiry', occurredAtMs),
+      LocalApiModelDecoder.optionalString(
+        wire.CurAddr, 'Peer.CurAddr', occurredAtMs),
+      LocalApiModelDecoder.optionalString(
+        wire.Relay, 'Peer.Relay', occurredAtMs),
+      LocalApiModelDecoder.optionalString(
+        wire.LastSeen, 'Peer.LastSeen', occurredAtMs),
       LocalApiModelDecoder.optionalBoolean(
         wire.ExitNode, 'Peer.ExitNode', occurredAtMs, false),
       LocalApiModelDecoder.optionalBoolean(

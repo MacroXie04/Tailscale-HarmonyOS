@@ -178,14 +178,28 @@ export class PeerStateSnapshot {
   readonly displayName: string;
   readonly dnsName: string;
   readonly online: boolean;
+  readonly active: boolean;
+  readonly currentEndpoint: string;
+  readonly relayRegion: string;
+  readonly lastSeen: string;
+  readonly keyExpiry: string;
+  readonly exitNodeCapable: boolean;
   private readonly addressItems: string[];
 
   constructor(stableNodeId: string, displayName: string, dnsName: string,
-    online: boolean, addresses: string[]) {
+    online: boolean, active: boolean, currentEndpoint: string,
+    relayRegion: string, lastSeen: string, keyExpiry: string,
+    exitNodeCapable: boolean, addresses: string[]) {
     this.stableNodeId = stableNodeId;
     this.displayName = displayName;
     this.dnsName = dnsName;
     this.online = online;
+    this.active = active;
+    this.currentEndpoint = currentEndpoint;
+    this.relayRegion = relayRegion;
+    this.lastSeen = lastSeen;
+    this.keyExpiry = keyExpiry;
+    this.exitNodeCapable = exitNodeCapable;
     this.addressItems = addresses.slice();
   }
 

@@ -16,7 +16,8 @@ The series does three narrowly scoped things:
    paths while keeping the injected `router.Router`, `dns.OSConfigurator`,
    userspace WireGuard, netstack, MagicDNS, direct UDP, and DERP components;
 3. uses the explicit OpenHarmony platform identity for client-route defaults,
-   DNS manager/link-change behavior, and encrypted-state host metadata.
+   DNS manager/link-change behavior, encrypted-state host metadata, and
+   Exit Node LAN-route discovery without changing behavior on existing OSes.
 
 Do not apply these patches in place to `third_party/tailscale`. Use
 `scripts/build-tailscale-engine.sh`, which verifies the pinned commit and

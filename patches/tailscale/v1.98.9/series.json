@@ -4,7 +4,7 @@
     "tag": "v1.98.9",
     "commit": "6c167d40fa37aeb51afa7ff336730670ea4762bf"
   },
-  "patchedTree": "69174cedb4b016e6bdf010aecbf91d5e6ac9fde2",
+  "patchedTree": "fb65a74c28a889625c754826664894ac3ac34a58",
   "patches": [
     {
       "file": "0001-openharmony-platform.patch",
@@ -12,7 +12,7 @@
     },
     {
       "file": "0002-openharmony-mobile-datapath.patch",
-      "sha256": "4f285e2a9b1132ba6b81de8d7c26e8914f2d4013718736a98c2abf2987267030"
+      "sha256": "e4e0575a5f8db58c15d7cf4bdada8b7af2bbb959e4298f1baee7bfd5dfb650c3"
     }
   ],
   "requiredBuildTags": [

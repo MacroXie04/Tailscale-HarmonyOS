@@ -396,6 +396,8 @@ export class VpnSessionCoordinator {
     plan: VpnRoutePlan,
     fingerprint: string
   ): Promise<VpnSessionResult> {
+    const atomicProvider: AtomicVpnReplacementProvider =
+      this.atomicProvider as AtomicVpnReplacementProvider;
     const oldConnection: VpnConnectionAdapter =
       this.connection as VpnConnectionAdapter;
     const oldTunFd: number = this.tunFd;
@@ -417,7 +419,7 @@ export class VpnSessionCoordinator {
 
     let replacement: PreparedAtomicVpnReplacement | undefined = undefined;
     try {
-      replacement = await this.atomicProvider.prepareReplacement(
+      replacement = await atomicProvider.prepareReplacement(
         oldConnection,
         config);
     } catch (error) {
@@ -762,7 +764,7 @@ export class VpnSessionCoordinator {
       const address: vpnExtension.LinkAddress = config.addresses[index];
       values.push(
         'address=' +
-        address.address.family.toString() + ':' +
+        (address.address.family ?? 0).toString() + ':' +
         address.address.address + '/' +
         address.prefixLength.toString());
     }
@@ -771,7 +773,7 @@ export class VpnSessionCoordinator {
       const route: vpnExtension.RouteInfo = routes[index];
       values.push(
         'route=' +
-        route.destination.address.family.toString() + ':' +
+        (route.destination.address.family ?? 0).toString() + ':' +
         route.destination.address.address + '/' +
         route.destination.prefixLength.toString() + ':' +
         route.isDefaultRoute.toString() + ':' +
