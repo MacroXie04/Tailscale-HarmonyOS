@@ -9,6 +9,7 @@ import (
 	"os"
 	"sync"
 
+	"github.com/tailscale/wireguard-go/rwcancel"
 	"github.com/tailscale/wireguard-go/tun"
 )
 
@@ -248,6 +249,7 @@ type fdTUN struct {
 	mu sync.Mutex
 
 	file   *os.File
+	cancel *rwcancel.RWCancel
 	mtu    int
 	name   string
 	events chan tun.Event
@@ -268,24 +270,30 @@ func newFDTUN(fd int, mtu int) (*fdTUN, error) {
 	if file == nil {
 		return nil, errors.New("failed to adopt TUN descriptor")
 	}
+	cancel, err := rwcancel.NewRWCancel(fd)
+	if err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("create cancellable TUN I/O: %w", err)
+	}
 	events := make(chan tun.Event, 1)
 	events <- tun.EventUp
 	return &fdTUN{
 		file:   file,
+		cancel: cancel,
 		mtu:    mtu,
 		name:   "tailscale0",
 		events: events,
 	}, nil
 }
 
-func (device *fdTUN) beginIO() (*os.File, error) {
+func (device *fdTUN) beginIO() (*rwcancel.RWCancel, error) {
 	device.mu.Lock()
 	defer device.mu.Unlock()
 	if device.closed {
 		return nil, os.ErrClosed
 	}
 	device.io.Add(1)
-	return device.file, nil
+	return device.cancel, nil
 }
 
 func (device *fdTUN) endIO() {
@@ -309,21 +317,24 @@ func (device *fdTUN) Read(
 	if offset < 0 || offset > len(buffers[0]) {
 		return 0, errors.New("invalid TUN read offset")
 	}
-	file, err := device.beginIO()
+	cancel, err := device.beginIO()
 	if err != nil {
 		return 0, err
 	}
 	defer device.endIO()
-	read, err := file.Read(buffers[0][offset:])
+	read, err := cancel.Read(buffers[0][offset:])
 	if err != nil {
 		return 0, err
+	}
+	if read == 0 {
+		return 0, io.ErrNoProgress
 	}
 	sizes[0] = read
 	return 1, nil
 }
 
 func (device *fdTUN) Write(buffers [][]byte, offset int) (int, error) {
-	file, err := device.beginIO()
+	cancel, err := device.beginIO()
 	if err != nil {
 		return 0, err
 	}
@@ -334,10 +345,12 @@ func (device *fdTUN) Write(buffers [][]byte, offset int) (int, error) {
 			return index, errors.New("invalid TUN write offset")
 		}
 		payload := buffer[offset:]
-		written, writeErr := file.Write(payload)
+		written, writeErr := cancel.Write(payload)
 		if writeErr != nil {
 			return index, writeErr
 		}
+		// A TUN write is one packet, not a byte stream. Retrying a partial
+		// write would inject the remainder as a second malformed packet.
 		if written != len(payload) {
 			return index, io.ErrShortWrite
 		}
@@ -375,13 +388,20 @@ func (device *fdTUN) Close() error {
 	}
 	device.closed = true
 	file := device.file
+	cancel := device.cancel
 	device.file = nil
+	device.cancel = nil
 	close(device.events)
 	device.mu.Unlock()
 
-	err := file.Close()
+	cancelErr := cancel.Cancel()
 	device.io.Wait()
-	return err
+	fileErr := file.Close()
+	cancel.Close()
+	if cancelErr != nil {
+		return cancelErr
+	}
+	return fileErr
 }
 
 func (device *fdTUN) BatchSize() int {

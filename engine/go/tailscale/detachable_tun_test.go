@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tailscale/wireguard-go/tun"
+	"golang.org/x/sys/unix"
 )
 
 type testTUN struct {
@@ -175,5 +176,58 @@ func TestFDTUNCloseUnblocksRead(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Close did not unblock fdTUN.Read")
+	}
+}
+
+func TestFDTUNReadWriteHonorsPacketOffsets(t *testing.T) {
+	descriptors, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := descriptors[1]
+	defer unix.Close(peer)
+
+	device, err := newFDTUN(descriptors[0], 1280)
+	if err != nil {
+		unix.Close(descriptors[0])
+		t.Fatal(err)
+	}
+	defer device.Close()
+
+	inbound := []byte{0x45, 0, 0, 20}
+	if _, err := unix.Write(peer, inbound); err != nil {
+		t.Fatal(err)
+	}
+	buffer := bytes.Repeat([]byte{0xaa}, 64)
+	sizes := make([]int, 1)
+	count, err := device.Read([][]byte{buffer}, sizes, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 || sizes[0] != len(inbound) {
+		t.Fatalf("Read = %d packets, %d bytes", count, sizes[0])
+	}
+	if !bytes.Equal(buffer[8:8+len(inbound)], inbound) {
+		t.Fatalf("read payload = %x, want %x", buffer[8:8+len(inbound)], inbound)
+	}
+	if !bytes.Equal(buffer[:8], bytes.Repeat([]byte{0xaa}, 8)) {
+		t.Fatal("read overwrote the packet headroom")
+	}
+
+	outbound := append(bytes.Repeat([]byte{0xbb}, 8), []byte{0x60, 0, 0, 0}...)
+	written, err := device.Write([][]byte{outbound}, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if written != 1 {
+		t.Fatalf("Write = %d packets, want 1", written)
+	}
+	received := make([]byte, 64)
+	size, err := unix.Read(peer, received)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(received[:size], outbound[8:]) {
+		t.Fatalf("written payload = %x, want %x", received[:size], outbound[8:])
 	}
 }
