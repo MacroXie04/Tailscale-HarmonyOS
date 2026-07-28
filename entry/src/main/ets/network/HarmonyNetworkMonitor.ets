@@ -16,6 +16,7 @@ export class NetworkSnapshot {
   readonly bearer: PhysicalBearer;
   readonly interfaceName: string;
   private readonly addressValues: Array<string>;
+  private readonly directlyConnectedRouteValues: Array<string>;
   private readonly dnsServerValues: Array<string>;
   readonly metered: boolean;
   readonly captivePortal: boolean;
@@ -30,6 +31,7 @@ export class NetworkSnapshot {
     bearer: PhysicalBearer,
     interfaceName: string,
     addresses: Array<string>,
+    directlyConnectedRoutes: Array<string>,
     dnsServers: Array<string>,
     metered: boolean,
     captivePortal: boolean,
@@ -43,6 +45,7 @@ export class NetworkSnapshot {
     this.bearer = bearer;
     this.interfaceName = interfaceName;
     this.addressValues = addresses.slice();
+    this.directlyConnectedRouteValues = directlyConnectedRoutes.slice();
     this.dnsServerValues = dnsServers.slice();
     this.metered = metered;
     this.captivePortal = captivePortal;
@@ -59,6 +62,10 @@ export class NetworkSnapshot {
     return this.dnsServerValues.slice();
   }
 
+  get directlyConnectedRoutes(): Array<string> {
+    return this.directlyConnectedRouteValues.slice();
+  }
+
   static offline(revision: number = 0): NetworkSnapshot {
     return new NetworkSnapshot(
       revision,
@@ -66,6 +73,7 @@ export class NetworkSnapshot {
       0,
       PhysicalBearer.None,
       '',
+      [],
       [],
       [],
       false,
@@ -84,6 +92,7 @@ export class NetworkSnapshot {
       this.bearer,
       this.interfaceName,
       this.addressValues,
+      this.directlyConnectedRouteValues,
       this.dnsServerValues,
       this.metered,
       this.captivePortal,
@@ -100,6 +109,7 @@ export class NetworkSnapshot {
       this.bearer,
       this.interfaceName,
       this.addressValues.join(','),
+      this.directlyConnectedRouteValues.join(','),
       this.dnsServerValues.join(','),
       this.metered ? '1' : '0',
       this.captivePortal ? '1' : '0',
@@ -163,6 +173,28 @@ export class NetworkSnapshotFactory {
     }
     addresses.sort();
 
+    const directlyConnectedRoutes: Array<string> = [];
+    for (let index: number = 0; index < properties.routes.length; index += 1) {
+      const route: connection.RouteInfo = properties.routes[index];
+      const address: string = route.destination.address.address;
+      const prefixLength: number = route.destination.prefixLength;
+      const family: number = route.destination.address.family ??
+        (address.indexOf(':') >= 0 ? 2 : 1);
+      if (route.interface !== properties.interfaceName ||
+        route.isDefaultRoute || route.isExcludedRoute === true ||
+        route.hasGateway || address.length === 0 ||
+        (family === 1 && prefixLength === 0) ||
+        (family === 2 && prefixLength === 0)) {
+        continue;
+      }
+      const normalized: string =
+        address + '/' + prefixLength.toString();
+      if (directlyConnectedRoutes.indexOf(normalized) < 0) {
+        directlyConnectedRoutes.push(normalized);
+      }
+    }
+    directlyConnectedRoutes.sort();
+
     const dnsServers: Array<string> = [];
     for (let index: number = 0; index < properties.dnses.length; index += 1) {
       const address: string = properties.dnses[index].address;
@@ -180,6 +212,7 @@ export class NetworkSnapshotFactory {
       NetworkSnapshotFactory.bearer(capabilities.bearerTypes),
       properties.interfaceName,
       addresses,
+      directlyConnectedRoutes,
       dnsServers,
       networkCaps.indexOf(connection.NetCap.NET_CAPABILITY_NOT_METERED) < 0,
       networkCaps.indexOf(connection.NetCap.NET_CAPABILITY_PORTAL) >= 0,
