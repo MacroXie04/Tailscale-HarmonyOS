@@ -140,6 +140,7 @@ class RecordingConnectionProvider implements VpnConnectionProvider {
 
 class InMemorySecureStore implements SecureStore {
   private value: Uint8Array | undefined = undefined;
+  failWrites: boolean = false;
 
   isAvailable(): boolean {
     return true;
@@ -159,6 +160,11 @@ class InMemorySecureStore implements SecureStore {
   }
 
   async writeState(key: string, value: Uint8Array): Promise<void> {
+    if (this.failWrites) {
+      throw new SecureStoreError(
+        SecureStoreErrorCode.HuksUnavailable,
+        'synthetic secure store failure');
+    }
     this.value = InMemorySecureStore.copy(value);
   }
 
@@ -301,6 +307,43 @@ class RecordingEngine implements ProductionEngineBridge {
           active: true,
           nameservers: ['100.100.100.100']
         }))
+      });
+    return reply.code;
+  }
+
+  async requestProtectedSocket(
+    generation: number,
+    socketFd: number
+  ): Promise<number> {
+    const reply: PlatformReply =
+      await this.dispatch({
+        id: '',
+        generation: generation,
+        type: 'protectSocket',
+        socketFd: socketFd,
+        key: '',
+        value: new Uint8Array(0),
+        routerConfig: new Uint8Array(0),
+        dnsConfig: new Uint8Array(0)
+      });
+    return reply.code;
+  }
+
+  async requestSecureStoreSet(
+    generation: number,
+    key: string,
+    value: Uint8Array
+  ): Promise<number> {
+    const reply: PlatformReply =
+      await this.dispatch({
+        id: '',
+        generation: generation,
+        type: 'secureStoreSet',
+        socketFd: -1,
+        key: key,
+        value: value,
+        routerConfig: new Uint8Array(0),
+        dnsConfig: new Uint8Array(0)
       });
     return reply.code;
   }
@@ -666,6 +709,117 @@ export default function productionIntegrationTest(): void {
           .assertLess(events.indexOf('engine:watch:true'));
         expect(events.indexOf('engine:watch:true'))
           .assertLess(events.indexOf('network:start'));
+      });
+
+    it('flushesAVpnReconfigureFromABackgroundGoCallback',
+      0, async () => {
+        const events: Array<string> = [];
+        const engine: RecordingEngine = new RecordingEngine(events);
+        const coordinator: TailscaleApplicationCoordinator =
+          new TailscaleApplicationCoordinator(
+            engine,
+            new PlatformVpnBroker(
+              new RecordingConnectionProvider(events),
+              engine),
+            new SecureStorePlatformService(
+              new InMemorySecureStore()),
+            new RecordingNetworkFactory(events),
+            new AuthBrowserLauncher(
+              new RecordingLinkOpener(events)),
+            new FixedClock());
+        expect((await coordinator.initialize('/private/state')).accepted)
+          .assertTrue();
+        events.splice(0, events.length);
+
+        expect(await engine.requestActiveReconfigure(1))
+          .assertEqual(EngineResultCode.Ok);
+        await new Promise<void>((resolve: () => void): void => {
+          setTimeout(resolve, 0);
+        });
+
+        expect(events.indexOf('vpn:create') >= 0).assertTrue();
+        expect(events.indexOf('engine:attach:41') >= 0).assertTrue();
+        expect(coordinator.snapshot().vpn.engineTunAttached).assertTrue();
+        await coordinator.stop();
+      });
+
+    it('tearsDownAfterALateSocketProtectionFailure',
+      0, async () => {
+        const events: Array<string> = [];
+        const behavior: RecordingConnectionBehavior =
+          new RecordingConnectionBehavior();
+        const engine: RecordingEngine = new RecordingEngine(events);
+        engine.emitInitialPlatformRequests = true;
+        const coordinator: TailscaleApplicationCoordinator =
+          new TailscaleApplicationCoordinator(
+            engine,
+            new PlatformVpnBroker(
+              new RecordingConnectionProvider(events, behavior),
+              engine),
+            new SecureStorePlatformService(
+              new InMemorySecureStore()),
+            new RecordingNetworkFactory(events),
+            new AuthBrowserLauncher(
+              new RecordingLinkOpener(events)),
+            new FixedClock());
+        expect((await coordinator.initialize('/private/state')).accepted)
+          .assertTrue();
+        events.splice(0, events.length);
+        behavior.failProtect = true;
+
+        expect(await engine.requestProtectedSocket(1, 99))
+          .assertEqual(EngineResultCode.SystemError);
+        await new Promise<void>((resolve: () => void): void => {
+          setTimeout(resolve, 0);
+        });
+
+        expect(coordinator.snapshot().lifecycle)
+          .assertEqual(ProductionLifecyclePhase.FailedClosed);
+        expect(events.indexOf('engine:ready:false') >= 0).assertTrue();
+        expect(events.indexOf('engine:stop') >= 0).assertTrue();
+        expect(events.indexOf('engine:destroy') >= 0).assertTrue();
+        expect(events.indexOf('vpn:destroy')).assertEqual(-1);
+        expect((await coordinator.stop()).accepted).assertTrue();
+      });
+
+    it('tearsDownAfterALateSecureStateFailure',
+      0, async () => {
+        const events: Array<string> = [];
+        const store: InMemorySecureStore = new InMemorySecureStore();
+        const engine: RecordingEngine = new RecordingEngine(events);
+        engine.emitInitialPlatformRequests = true;
+        const coordinator: TailscaleApplicationCoordinator =
+          new TailscaleApplicationCoordinator(
+            engine,
+            new PlatformVpnBroker(
+              new RecordingConnectionProvider(events),
+              engine),
+            new SecureStorePlatformService(store),
+            new RecordingNetworkFactory(events),
+            new AuthBrowserLauncher(
+              new RecordingLinkOpener(events)),
+            new FixedClock());
+        expect((await coordinator.initialize('/private/state')).accepted)
+          .assertTrue();
+        events.splice(0, events.length);
+        store.failWrites = true;
+
+        expect(await engine.requestSecureStoreSet(
+          1,
+          'state',
+          text('identity')))
+          .assertEqual(EngineResultCode.SecureStoreError);
+        await new Promise<void>((resolve: () => void): void => {
+          setTimeout(resolve, 0);
+        });
+
+        expect(coordinator.snapshot().lifecycle)
+          .assertEqual(ProductionLifecyclePhase.FailedClosed);
+        expect(events.indexOf('engine:ready:false') >= 0).assertTrue();
+        expect(events.indexOf('engine:stop') >= 0).assertTrue();
+        expect(events.indexOf('engine:destroy') >= 0).assertTrue();
+        expect(events.indexOf('vpn:destroy')).assertEqual(-1);
+        expect((await coordinator.stop()).accepted).assertTrue();
       });
 
     it('waitsForInitialPhysicalDnsPropagationBeforeReadyAndLogin',

@@ -210,8 +210,9 @@ interface NotificationGenerationWire {
  *  7. start notification watching;
  *  8. only then permit interactive login or profile recovery.
  *
- * Platform-request handlers never invoke an engine operation. VPN TUN work is
- * flushed after the enclosing engine or LocalAPI operation resolves.
+ * Platform-request handlers always acknowledge Go before scheduling an engine
+ * operation. An explicit native caller and the post-completion lifecycle queue
+ * both flush deferred VPN work; broker serialization makes this idempotent.
  */
 export class TailscaleApplicationCoordinator
 implements NetworkChangeSink, NativeOperationObserver,
@@ -830,24 +831,20 @@ EngineGenerationSource {
             reply.resultCode,
             reply.value);
         }
-        if (request.type === 'vpnReconfigure') {
-          this.receiveVpnPlatformCompletion(
-            request.generation,
-            request.id,
-            completed);
-        }
+        this.receivePlatformRequestCompletion(
+          request,
+          reply.resultCode,
+          completed);
       },
       (): void => {
         const completed: boolean =
           this.engine.completePlatformRequest(
           request.id,
           EngineResultCode.SystemError);
-        if (request.type === 'vpnReconfigure') {
-          this.receiveVpnPlatformCompletion(
-            request.generation,
-            request.id,
-            completed);
-        }
+        this.receivePlatformRequestCompletion(
+          request,
+          EngineResultCode.SystemError,
+          completed);
       }).finally((): void => {
         this.platformRequestsInFlightValue -= 1;
         if (this.platformRequestsInFlightValue === 0) {
@@ -867,41 +864,131 @@ EngineGenerationSource {
       });
   }
 
-  private receiveVpnPlatformCompletion(
-    generation: number,
-    requestId: string,
+  private receivePlatformRequestCompletion(
+    request: PlatformRequest,
+    resultCode: EngineResultCode,
     completed: boolean
   ): void {
-    const disposition: PlatformRequestCompletionDisposition =
-      this.vpnBroker.platformRequestCompletion(
-        generation,
-        requestId,
-        completed);
-    if (disposition !==
-      PlatformRequestCompletionDisposition.ExpiredFailClosed) {
+    if (request.type !== 'vpnReconfigure') {
+      if (TailscaleApplicationCoordinator.platformRequestFailed(
+        request,
+        resultCode,
+        completed)) {
+        this.schedulePlatformFailure(
+          request.generation,
+          request.type === 'protectSocket' ?
+            'Mandatory outer-socket protection failed' :
+            'HUKS-backed Tailscale state access failed');
+      }
       return;
     }
-    // completePlatformRequest(false) means the native deadline has already
-    // resolved the Go waiter. Do not wait for another native operation to
-    // discover the staged OS VPN. Queue fail-closed teardown on the lifecycle
-    // serializer so a concurrent explicit stop remains the sole cleanup owner.
+
+    const disposition: PlatformRequestCompletionDisposition =
+      this.vpnBroker.platformRequestCompletion(
+        request.generation,
+        request.id,
+        completed);
+    if (!completed ||
+      disposition ===
+        PlatformRequestCompletionDisposition.ExpiredFailClosed) {
+      this.schedulePlatformFailure(
+        request.generation,
+        'VPN platform acknowledgement expired after OS configuration');
+      return;
+    }
+    if (disposition ===
+      PlatformRequestCompletionDisposition.Accepted) {
+      this.schedulePlatformFlush(request.generation);
+      return;
+    }
+    if (resultCode !== EngineResultCode.Ok) {
+      this.schedulePlatformFailure(
+        request.generation,
+        'The native VPN configuration request failed');
+    }
+  }
+
+  /**
+   * Reconfiguration can originate from a LocalBackend background goroutine,
+   * after the ArkTS call that started the backend has already returned. Queue
+   * the deferred TUN work after acknowledging Go; the broker is serialized, so
+   * an explicit caller's normal afterNativeOperation flush remains idempotent.
+   */
+  private schedulePlatformFlush(generation: number): void {
     this.serializeLifecycle(async (): Promise<void> => {
-      if (this.teardownRequested ||
-        this.lifecycleValue === ProductionLifecyclePhase.Stopping ||
-        this.lifecycleValue === ProductionLifecyclePhase.Stopped ||
-        this.lifecycleValue === ProductionLifecyclePhase.FailedClosed) {
+      if (this.ignorePlatformFollowUp(generation)) {
         return;
       }
-      await this.failClosedAfterPlatformFailure(
-        generation,
-        'VPN platform acknowledgement expired after OS configuration');
+      try {
+        await this.afterNativeOperation(generation);
+      } catch (error) {
+        await this.failClosedAfterPlatformFailure(
+          generation,
+          'Deferred background VPN platform work failed');
+      }
     }).then(
-        (): void => {
-        },
-        (): void => {
-          this.failureTeardownRunning = false;
-          this.touch();
-        });
+      (): void => {
+      },
+      (): void => {
+        this.failureTeardownRunning = false;
+        this.touch();
+      });
+  }
+
+  /**
+   * Socket and secure-state callbacks can also arrive without an enclosing
+   * ArkTS native operation. Complete the callback first, then serialize full
+   * engine teardown while retaining the OS VPN as a fail-closed capture.
+   */
+  private schedulePlatformFailure(
+    generation: number,
+    detail: string
+  ): void {
+    this.serializeLifecycle(async (): Promise<void> => {
+      if (this.ignorePlatformFollowUp(generation)) {
+        return;
+      }
+      await this.failClosedAfterPlatformFailure(generation, detail);
+    }).then(
+      (): void => {
+      },
+      (): void => {
+        this.failureTeardownRunning = false;
+        this.touch();
+      });
+  }
+
+  private ignorePlatformFollowUp(generation: number): boolean {
+    return this.teardownRequested ||
+      generation !== this.generationValue ||
+      generation <= 0 ||
+      this.lifecycleValue === ProductionLifecyclePhase.Stopping ||
+      this.lifecycleValue === ProductionLifecyclePhase.Stopped ||
+      this.lifecycleValue === ProductionLifecyclePhase.FailedClosed;
+  }
+
+  private static platformRequestFailed(
+    request: PlatformRequest,
+    resultCode: EngineResultCode,
+    completed: boolean
+  ): boolean {
+    if (!completed) {
+      return true;
+    }
+    if (request.type === 'protectSocket') {
+      return resultCode !== EngineResultCode.Ok;
+    }
+    if (request.type === 'secureStoreGet' &&
+      resultCode === EngineResultCode.InvalidState) {
+      // A missing key is the StateStore contract for a first installation.
+      return false;
+    }
+    if (request.type === 'secureStoreSet' ||
+      request.type === 'secureStoreGet' ||
+      request.type === 'secureStoreDelete') {
+      return resultCode !== EngineResultCode.Ok;
+    }
+    return false;
   }
 
   private async dispatchPlatformRequest(
