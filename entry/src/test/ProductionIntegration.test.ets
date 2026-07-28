@@ -39,6 +39,7 @@ import {
   SecureStorePlatformService
 } from '../main/ets/integration/PlatformVpnBroker';
 import {
+  ProductionCoordinatorRole,
   ProductionCoordinatorResult,
   ProductionLifecyclePhase,
   TailscaleApplicationCoordinator
@@ -901,7 +902,7 @@ export default function productionIntegrationTest(): void {
         expect(broker.snapshot().phase)
           .assertEqual(PlatformVpnPhase.ProtectionReady);
         expect(coordinator.snapshot().application.authentication.state)
-          .assertEqual(AuthenticationState.Connecting);
+          .assertEqual(AuthenticationState.SignedIn);
 
         expect((await coordinator.connectTailnet()).accepted)
           .assertTrue();
@@ -910,6 +911,53 @@ export default function productionIntegrationTest(): void {
         expect(coordinator.snapshot().application.authentication.state)
           .assertEqual(AuthenticationState.Running);
         await coordinator.stop();
+      });
+
+    it('releasesAuthenticationEngineBeforeVpnHandoff',
+      0, async () => {
+        const events: Array<string> = [];
+        const engine: ProfileAwareRecordingEngine =
+          new ProfileAwareRecordingEngine(events);
+        const coordinator: TailscaleApplicationCoordinator =
+          new TailscaleApplicationCoordinator(
+            engine,
+            new PlatformVpnBroker(
+              new RecordingConnectionProvider(events),
+              engine),
+            new SecureStorePlatformService(
+              new InMemorySecureStore()),
+            new RecordingNetworkFactory(events),
+            new AuthBrowserLauncher(
+              new RecordingLinkOpener(events)),
+            new FixedClock(),
+            undefined,
+            ProductionCoordinatorRole.Authentication);
+
+        expect((await coordinator.initialize('/private/state')).accepted)
+          .assertTrue();
+        expect((await coordinator.recoverSavedProfile()).accepted)
+          .assertTrue();
+        expect(coordinator.snapshot().application.authentication.state)
+          .assertEqual(AuthenticationState.SignedIn);
+        expect(coordinator.snapshot().application.vpn.authorizationGranted)
+          .assertFalse();
+        expect(coordinator.snapshot().application.vpn.socketProtectionReady)
+          .assertFalse();
+        expect(events.includes('vpn:create')).assertFalse();
+        expect((await coordinator.connectTailnet()).accepted)
+          .assertFalse();
+
+        const handoff: ProductionCoordinatorResult =
+          await coordinator.prepareVpnHandoff();
+        expect(handoff.accepted).assertTrue();
+        expect(coordinator.snapshot().lifecycle)
+          .assertEqual(ProductionLifecyclePhase.Stopped);
+        expect(events.indexOf('engine:watch:false'))
+          .assertLess(events.indexOf('engine:ready:false'));
+        expect(events.indexOf('engine:ready:false'))
+          .assertLess(events.indexOf('engine:stop'));
+        expect(events.indexOf('engine:stop'))
+          .assertLess(events.indexOf('engine:destroy'));
       });
 
     it('flushesAVpnReconfigureFromABackgroundGoCallback',

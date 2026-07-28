@@ -18,6 +18,7 @@ import { LocalApiCodec } from '../main/ets/backend/LocalApiTransport';
 import {
   DEFAULT_TAILSCALE_CONTROL_URL,
   LoginController,
+  LoginRuntimeMode,
   NON_SAAS_CONTROL_WARNING
 } from '../main/ets/auth/LoginController';
 import {
@@ -147,12 +148,17 @@ class ControllerFixture {
     new ApplicationStateStore(0);
   readonly opener: RecordingOpener = new RecordingOpener();
   readonly clock: IncrementingClock = new IncrementingClock();
-  readonly controller: LoginController =
-    new LoginController(
+  readonly controller: LoginController;
+
+  constructor(runtimeMode: LoginRuntimeMode =
+    LoginRuntimeMode.ConnectAfterAuthentication) {
+    this.controller = new LoginController(
       this.backend,
       this.store,
       new AuthBrowserLauncher(this.opener),
-      this.clock);
+      this.clock,
+      runtimeMode);
+  }
 }
 
 function emptyProfile(): TailscaleLoginProfileView {
@@ -266,7 +272,223 @@ export default function loginControllerTest(): void {
         expect(fixture.controller.snapshot().authentication.selectedProfileId)
           .assertEqual('a001');
         expect(fixture.backend.calls.includes('want:true')).assertTrue();
+        expect(fixture.backend.calls.includes('start:running')).assertTrue();
         expect(fixture.backend.calls.includes('login-interactive')).assertTrue();
+      });
+
+    it('authenticatesWithoutStartingVpnAndCompletesInSignedInState',
+      0, async () => {
+        const fixture: ControllerFixture =
+          new ControllerFixture(LoginRuntimeMode.AuthenticationOnly);
+        expect(await fixture.controller.startFirstLogin(
+          DEFAULT_TAILSCALE_CONTROL_URL, true)).assertTrue();
+        expect(fixture.backend.calls.includes('start:stopped')).assertTrue();
+        expect(fixture.backend.calls.includes('want:false')).assertTrue();
+        expect(fixture.backend.calls.includes('want:true')).assertFalse();
+        expect(fixture.backend.calls.includes('login-interactive')).assertTrue();
+
+        const alice: TailscaleLoginProfileView =
+          makeProfile('a001', 'Alice', DEFAULT_TAILSCALE_CONTROL_URL);
+        fixture.backend.profileStatusValue =
+          new TailscaleProfileStatusView(alice, [alice]);
+        fixture.backend.statusValue =
+          makeStatus(TailscaleBackendState.Running, true);
+        fixture.backend.prefsValue = new TailscalePrefsView(
+          DEFAULT_TAILSCALE_CONTROL_URL, true, false, true, '', false);
+        const generation: number =
+          fixture.controller.snapshot().engineGeneration;
+        const callsBeforeCompletion: number =
+          fixture.backend.calls.length;
+
+        expect(await fixture.controller.handleNotification(
+          notification(
+            generation,
+            'BackendStateChanged',
+            ',"state":"Running"'),
+          true)).assertTrue();
+        expect(fixture.controller.snapshot().authentication.state)
+          .assertEqual(AuthenticationState.SignedIn);
+        expect(fixture.controller.snapshot().authentication.selectedProfileId)
+          .assertEqual('a001');
+        expect(fixture.backend.prefsValue.wantRunning).assertFalse();
+        expect(fixture.backend.calls.slice(callsBeforeCompletion)
+          .includes('want:false')).assertTrue();
+        expect(await fixture.controller.cancelLogin()).assertFalse();
+      });
+
+    it('recoversPausedIdentityAsSignedInWithoutInteractiveLogin',
+      0, async () => {
+        const fixture: ControllerFixture =
+          new ControllerFixture(LoginRuntimeMode.AuthenticationOnly);
+        const alice: TailscaleLoginProfileView =
+          makeProfile('a001', 'Alice', DEFAULT_TAILSCALE_CONTROL_URL);
+        fixture.backend.profileStatusValue =
+          new TailscaleProfileStatusView(alice, [alice]);
+        fixture.backend.statusValue =
+          makeStatus(TailscaleBackendState.Stopped, true);
+        fixture.backend.prefsValue = new TailscalePrefsView(
+          DEFAULT_TAILSCALE_CONTROL_URL, false, false, true, '', false);
+
+        expect(await fixture.controller.recoverAfterRestart()).assertTrue();
+        expect(fixture.controller.snapshot().authentication.state)
+          .assertEqual(AuthenticationState.SignedIn);
+        expect(fixture.controller.snapshot().authentication.accountDisplayName)
+          .assertEqual('Alice');
+        expect(fixture.backend.calls.includes('resume')).assertTrue();
+        expect(fixture.backend.calls.includes('want:false')).assertTrue();
+        expect(fixture.backend.calls.includes('login-interactive')).assertFalse();
+      });
+
+    it('pausesVpnRoleReloginUntilAnExplicitConnectAction',
+      0, async () => {
+        const fixture: ControllerFixture =
+          new ControllerFixture(LoginRuntimeMode.ExplicitConnect);
+        expect(await fixture.controller.startFirstLogin(
+          DEFAULT_TAILSCALE_CONTROL_URL, true)).assertTrue();
+
+        const alice: TailscaleLoginProfileView =
+          makeProfile('a001', 'Alice', DEFAULT_TAILSCALE_CONTROL_URL);
+        fixture.backend.profileStatusValue =
+          new TailscaleProfileStatusView(alice, [alice]);
+        fixture.backend.statusValue =
+          makeStatus(TailscaleBackendState.Running, true);
+        // LocalBackend turns this on when browser authentication completes.
+        fixture.backend.prefsValue = new TailscalePrefsView(
+          DEFAULT_TAILSCALE_CONTROL_URL, true, false, true, '', false);
+        const generation: number =
+          fixture.controller.snapshot().engineGeneration;
+
+        expect(await fixture.controller.handleNotification(
+          notification(
+            generation,
+            'BackendStateChanged',
+            ',"state":"Running"'),
+          true)).assertTrue();
+        expect(fixture.backend.prefsValue.wantRunning).assertFalse();
+        expect(fixture.controller.snapshot().authentication.state)
+          .assertEqual(AuthenticationState.SignedIn);
+
+        fixture.controller.allowExplicitConnection();
+        fixture.backend.prefsValue = new TailscalePrefsView(
+          DEFAULT_TAILSCALE_CONTROL_URL, true, false, true, '', false);
+        const callsBeforeConnectRefresh: number =
+          fixture.backend.calls.length;
+        expect(await fixture.controller.refreshCurrentState()).assertTrue();
+        expect(fixture.controller.snapshot().authentication.state)
+          .assertEqual(AuthenticationState.Running);
+        expect(fixture.backend.calls.slice(callsBeforeConnectRefresh)
+          .includes('want:false')).assertFalse();
+      });
+
+    it('preservesAnExplicitlyRunningVpnDuringExtensionRecovery',
+      0, async () => {
+        const fixture: ControllerFixture =
+          new ControllerFixture(LoginRuntimeMode.ExplicitConnect);
+        const alice: TailscaleLoginProfileView =
+          makeProfile('a001', 'Alice', DEFAULT_TAILSCALE_CONTROL_URL);
+        fixture.backend.profileStatusValue =
+          new TailscaleProfileStatusView(alice, [alice]);
+        fixture.backend.statusValue =
+          makeStatus(TailscaleBackendState.Running, true);
+        fixture.backend.prefsValue = new TailscalePrefsView(
+          DEFAULT_TAILSCALE_CONTROL_URL, true, false, true, '', false);
+
+        expect(await fixture.controller.recoverAfterRestart()).assertTrue();
+        expect(fixture.controller.snapshot().authentication.state)
+          .assertEqual(AuthenticationState.Running);
+        expect(fixture.backend.calls.includes('want:false')).assertFalse();
+      });
+
+    it('revokesExplicitConnectAllowanceWhenNeedsLoginIsNotified',
+      0, async () => {
+        const fixture: ControllerFixture =
+          new ControllerFixture(LoginRuntimeMode.ExplicitConnect);
+        const alice: TailscaleLoginProfileView =
+          makeProfile('a001', 'Alice', DEFAULT_TAILSCALE_CONTROL_URL);
+        fixture.backend.profileStatusValue =
+          new TailscaleProfileStatusView(alice, [alice]);
+        fixture.backend.statusValue =
+          makeStatus(TailscaleBackendState.Running, true);
+        fixture.backend.prefsValue = new TailscalePrefsView(
+          DEFAULT_TAILSCALE_CONTROL_URL, true, false, true, '', false);
+        expect(await fixture.controller.recoverAfterRestart()).assertTrue();
+        const generation: number =
+          fixture.controller.snapshot().engineGeneration;
+
+        fixture.backend.statusValue =
+          makeStatus(TailscaleBackendState.NeedsLogin, true, true);
+        expect(await fixture.controller.handleNotification(
+          notification(
+            generation,
+            'BackendStateChanged',
+            ',"state":"NeedsLogin"'),
+          true)).assertTrue();
+        expect(fixture.controller.snapshot().authentication.state)
+          .assertEqual(AuthenticationState.ReauthenticationRequired);
+
+        // LocalBackend enables WantRunning again when reauthentication
+        // completes. The revoked allowance must pause it until Connect.
+        fixture.backend.statusValue =
+          makeStatus(TailscaleBackendState.Running, true);
+        fixture.backend.prefsValue = new TailscalePrefsView(
+          DEFAULT_TAILSCALE_CONTROL_URL, true, false, true, '', false);
+        const callsBeforeCompletion: number =
+          fixture.backend.calls.length;
+        expect(await fixture.controller.handleNotification(
+          notification(
+            generation,
+            'BackendStateChanged',
+            ',"state":"Running"'),
+          true)).assertTrue();
+        expect(fixture.backend.prefsValue.wantRunning).assertFalse();
+        expect(fixture.backend.calls.slice(callsBeforeCompletion)
+          .includes('want:false')).assertTrue();
+        expect(fixture.controller.snapshot().authentication.state)
+          .assertEqual(AuthenticationState.SignedIn);
+      });
+
+    it('revokesExplicitConnectAllowanceWhenBrowseToUrlStartsReauth',
+      0, async () => {
+        const fixture: ControllerFixture =
+          new ControllerFixture(LoginRuntimeMode.ExplicitConnect);
+        const alice: TailscaleLoginProfileView =
+          makeProfile('a001', 'Alice', DEFAULT_TAILSCALE_CONTROL_URL);
+        fixture.backend.profileStatusValue =
+          new TailscaleProfileStatusView(alice, [alice]);
+        fixture.backend.statusValue =
+          makeStatus(TailscaleBackendState.Running, true);
+        fixture.backend.prefsValue = new TailscalePrefsView(
+          DEFAULT_TAILSCALE_CONTROL_URL, true, false, true, '', false);
+        expect(await fixture.controller.recoverAfterRestart()).assertTrue();
+        const generation: number =
+          fixture.controller.snapshot().engineGeneration;
+
+        expect(await fixture.controller.handleNotification(
+          notification(
+            generation,
+            'BrowseToURL',
+            ',"url":"https://login.tailscale.com/a/reauth"'),
+          true)).assertTrue();
+        expect(fixture.controller.snapshot().authentication.state)
+          .assertEqual(AuthenticationState.WaitingForAuthorization);
+
+        fixture.backend.statusValue =
+          makeStatus(TailscaleBackendState.Running, true);
+        fixture.backend.prefsValue = new TailscalePrefsView(
+          DEFAULT_TAILSCALE_CONTROL_URL, true, false, true, '', false);
+        const callsBeforeCompletion: number =
+          fixture.backend.calls.length;
+        expect(await fixture.controller.handleNotification(
+          notification(
+            generation,
+            'BackendStateChanged',
+            ',"state":"Running"'),
+          true)).assertTrue();
+        expect(fixture.backend.prefsValue.wantRunning).assertFalse();
+        expect(fixture.backend.calls.slice(callsBeforeCompletion)
+          .includes('want:false')).assertTrue();
+        expect(fixture.controller.snapshot().authentication.state)
+          .assertEqual(AuthenticationState.SignedIn);
       });
 
     it('abandonsLoginWithoutLoggingOutOrDeletingIdentity', 0, async () => {

@@ -4,6 +4,9 @@ import {
   LocalApiClock,
   SystemLocalApiClock
 } from '../backend/LocalApiClient';
+import {
+  NativeEngineRuntimeRole
+} from '../native/NativeEngineBridge';
 import { HuksSecureStore } from '../security/SecureStore';
 import {
   HarmonyNetworkMonitorFactory,
@@ -35,7 +38,8 @@ export class HarmonyProductionFactory {
     clock: LocalApiClock = new SystemLocalApiClock()
   ): TailscaleApplicationCoordinator {
     const engine: ProductionEngineBridge =
-      new NativeProductionEngineBridge();
+      new NativeProductionEngineBridge(
+        NativeEngineRuntimeRole.Vpn);
     const vpnBroker: PlatformVpnBroker =
       new PlatformVpnBroker(
         new HarmonyVpnConnectionProvider(context),

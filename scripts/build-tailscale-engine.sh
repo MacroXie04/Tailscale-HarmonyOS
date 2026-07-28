@@ -525,6 +525,7 @@ printf '%s\n' \
   ts_engine_attach_tun \
   ts_engine_build_version \
   ts_engine_create \
+  ts_engine_create_v2 \
   ts_engine_destroy \
   ts_engine_detach_tun \
   ts_engine_localapi \

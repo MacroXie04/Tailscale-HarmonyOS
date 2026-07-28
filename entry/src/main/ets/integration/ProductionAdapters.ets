@@ -14,6 +14,7 @@ import {
   EngineEventHandler,
   LocalApiResponse as NativeLocalApiResponse,
   NativeEngineBridge,
+  NativeEngineRuntimeRole,
   PlatformRequestHandler
 } from '../native/NativeEngineBridge';
 import {
@@ -156,11 +157,14 @@ export class NativeProductionEngineBridge
 implements ProductionEngineBridge {
   private readonly handlerRegistry: RebindableNativeHandlerRegistry;
   private readonly handlerOwner: number;
+  private readonly runtimeRole: NativeEngineRuntimeRole;
 
   constructor(
+    runtimeRole: NativeEngineRuntimeRole = NativeEngineRuntimeRole.Vpn,
     handlerRegistry: RebindableNativeHandlerRegistry =
       PROCESS_NATIVE_HANDLER_REGISTRY
   ) {
+    this.runtimeRole = runtimeRole;
     this.handlerRegistry = handlerRegistry;
     this.handlerOwner = handlerRegistry.allocateOwner();
   }
@@ -168,10 +172,14 @@ implements ProductionEngineBridge {
   async create(stateDirectory: string): Promise<number> {
     this.handlerRegistry.beginCreate(this.handlerOwner);
     try {
-      return await NativeEngineBridge.create(stateDirectory);
+      return await NativeEngineBridge.create(
+        stateDirectory,
+        this.runtimeRole);
     } catch (error) {
       this.handlerRegistry.releaseOwner(this.handlerOwner);
-      throw new Error('Native engine creation failed');
+      // Preserve the native resultCode (especially AlreadyRunning) so owner
+      // handoff recovery can distinguish a transient lock from other failures.
+      throw error as Error;
     }
   }
 

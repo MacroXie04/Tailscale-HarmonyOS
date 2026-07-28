@@ -50,3 +50,67 @@ export class ProductionHostObservationGate {
     this.hostId = '';
   }
 }
+
+/**
+ * Monotonic evidence that a VPN extension host completed lifecycle teardown.
+ *
+ * Callers capture a checkpoint before starting an operation that may create an
+ * extension. A clean HostStopping observed after that checkpoint remains valid
+ * even when it arrives before the caller enters its cleanup routine.
+ */
+export class ProductionHostTeardownGate {
+  private stoppingRevisionValue: number = 0;
+  private cleanStoppingRevisionValue: number = 0;
+
+  checkpoint(): number {
+    return this.stoppingRevisionValue;
+  }
+
+  observe(clean: boolean): void {
+    this.stoppingRevisionValue += 1;
+    if (clean) {
+      this.cleanStoppingRevisionValue =
+        this.stoppingRevisionValue;
+    }
+  }
+
+  hasCleanStopAfter(checkpoint: number): boolean {
+    return this.cleanStoppingRevisionValue > checkpoint;
+  }
+}
+
+/**
+ * Defers clean HostStopping recovery while a Connect ownership handoff is
+ * active, then allows exactly one recovery decision when that handoff ends.
+ */
+export class ProductionHostStopRecoveryGate {
+  private deferredValue: boolean = false;
+
+  observeHostStopping(
+    clean: boolean,
+    suppressed: boolean,
+    connectInFlight: boolean,
+    uiAttached: boolean
+  ): boolean {
+    if (!clean || suppressed || !uiAttached) {
+      return false;
+    }
+    if (connectInFlight) {
+      this.deferredValue = true;
+      return false;
+    }
+    return true;
+  }
+
+  finishConnect(
+    hostObserved: boolean,
+    uiAttached: boolean,
+    suppressed: boolean
+  ): boolean {
+    if (!this.deferredValue) {
+      return false;
+    }
+    this.deferredValue = false;
+    return !hostObserved && uiAttached && !suppressed;
+  }
+}

@@ -19,11 +19,13 @@
 #include <unistd.h>
 
 struct ts_engine {
-    explicit ts_engine(const char *directory) : state_directory(directory) {}
+    ts_engine(const char *directory, ts_engine_role runtime_role)
+        : state_directory(directory), role(runtime_role) {}
 
     std::mutex mutex;
     ts_platform_callbacks callbacks{};
     std::string state_directory;
+    ts_engine_role role = TS_ENGINE_ROLE_VPN;
     bool running = false;
     int tun_fd = -1;
 };
@@ -144,11 +146,24 @@ ts_result ts_engine_create(
     const char *state_directory,
     ts_engine **out_engine)
 {
+    return ts_engine_create_v2(
+        callbacks, state_directory, TS_ENGINE_ROLE_VPN, out_engine);
+}
+
+ts_result ts_engine_create_v2(
+    const ts_platform_callbacks *callbacks,
+    const char *state_directory,
+    ts_engine_role role,
+    ts_engine **out_engine)
+{
     if (out_engine == nullptr) {
         return TS_RESULT_INVALID_ARGUMENT;
     }
     *out_engine = nullptr;
     if (state_directory == nullptr) {
+        return TS_RESULT_INVALID_ARGUMENT;
+    }
+    if (role != TS_ENGINE_ROLE_AUTHENTICATION && role != TS_ENGINE_ROLE_VPN) {
         return TS_RESULT_INVALID_ARGUMENT;
     }
 
@@ -169,7 +184,7 @@ ts_result ts_engine_create(
     }
 
     try {
-        ts_engine *created = new ts_engine(state_directory);
+        ts_engine *created = new ts_engine(state_directory, role);
         if (callbacks != nullptr) {
             created->callbacks = normalized_callbacks;
         }
@@ -216,6 +231,9 @@ ts_result ts_engine_set_tun_fd(ts_engine *engine, int tun_fd)
 
     try {
         std::lock_guard<std::mutex> lock(engine->mutex);
+        if (engine->role == TS_ENGINE_ROLE_AUTHENTICATION) {
+            return TS_RESULT_NOT_SUPPORTED;
+        }
         if (!engine->running) {
             return TS_RESULT_INVALID_STATE;
         }
@@ -248,6 +266,9 @@ ts_result ts_engine_detach_tun(ts_engine *engine)
     }
     try {
         std::lock_guard<std::mutex> lock(engine->mutex);
+        if (engine->role == TS_ENGINE_ROLE_AUTHENTICATION) {
+            return TS_RESULT_NOT_SUPPORTED;
+        }
         CloseDescriptor(&engine->tun_fd);
         return TS_RESULT_OK;
     } catch (...) {

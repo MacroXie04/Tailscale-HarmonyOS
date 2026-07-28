@@ -1,18 +1,20 @@
 # LocalAPI contract
 
 The HarmonyOS client uses Tailscale's LocalAPI as an in-process control
-boundary between extension-process ArkTS and `ipnlocal.LocalBackend`. It is not
-exposed as a network listener, a UI-process IPC protocol, or a general-purpose
-HTTP client.
+boundary between the current role's ArkTS coordinator and
+`ipnlocal.LocalBackend`. Before VPN authorization both run in the UI
+authentication process; after **Connect** both run in the extension process.
+LocalAPI is not exposed as a network listener, cross-process protocol, or
+general-purpose HTTP client.
 
 ## Status and evidence boundary
 
 | Capability | Status | Evidence boundary |
 | --- | --- | --- |
-| C ABI and native/ArkTS transport | Build verified | ABI 1.1, bridge code, and typed ArkTS callers compile for API 21. |
+| C ABI and native/ArkTS transport | Implemented | ABI 1.2 role-aware create and typed callers exist; complete new-flow gate rerun remains. |
 | Go LocalAPI handler and validation | Implemented | Host tests cover paths, methods, limits, readiness gates, timeout, cancellation, and response ownership. |
 | ArkTS models and login client | Build verified | Source review and API 21 `UnitTestBuild` type-check the endpoint and decoder test sources; local Hypium assertions did not execute. |
-| LocalAPI calls inside the production extension on target | Blocked | The emulator never delivered the VPN extension `onCreate`, so the production `LocalBackend` was not available. |
+| LocalAPI calls in either production role on target | Blocked | No production authentication or VPN-role `LocalBackend` ran on target. |
 | Authentication, peer status, or exit-node mutation on target | Blocked | No target LocalAPI request/response evidence exists. |
 
 The API 21 Go runtime probe identity/startup result does not establish that
@@ -25,28 +27,29 @@ timeout. The native bridge copies those values into the versioned C request.
 Go validates the request again before invoking the in-process
 `localapi.Handler`.
 
-The UIAbility is a separate process. User actions first cross the strict
-schema-1 CommonEvent command bridge, where they are request-ID correlated,
-time bounded, and serialized by the extension host. Only the extension's
-coordinator can translate an accepted command into a typed LocalAPI call.
-LocalAPI request/response bodies, native buffers, and handler objects never
-cross that process boundary.
+While disconnected, user actions call the UI-process authentication
+coordinator directly. After the extension owns the engine, actions cross the
+strict schema-1 CommonEvent bridge and are serialized by the extension host.
+LocalAPI request/response bodies, native buffers, handler objects, and identity
+state never cross that process boundary.
 
 The handler runs as `ipnauth.Self` and permits reads and writes. The ABI adds a
 stricter production gate:
 
 - the engine must be in its running phase;
-- non-`GET`/`HEAD` requests require platform readiness and secure platform
-  services; and
+- non-`GET`/`HEAD` requests require role-appropriate platform readiness:
+  secure-store services for authentication and the complete callback set for
+  VPN; and
 - `/localapi/v0/watch-ipn-bus` is always rejected because events use the
   dedicated notification ABI.
 
 No caller may use LocalAPI to bypass VPN readiness, secure storage, or the
 generation-scoped notification contract.
 
-## ABI 1.1 request and response
+## ABI 1.2 request and response
 
-The encoded ABI version is `0x01001000`.
+The encoded ABI version is `0x01002000`. Request/response buffer fields retain
+the prior bounded contract; ABI 1.2 adds role-aware engine creation.
 
 | Field | Contract |
 | --- | --- |
@@ -100,18 +103,19 @@ The current `TailscaleLocalApiClient` intentionally exposes a narrow set.
 | List profiles | `GET /localapi/v0/profiles/` | `200` JSON array |
 | Switch profile | `POST /localapi/v0/profiles/{encoded-id}` | `204` |
 
-The initial start body is:
+The normal login-before-VPN start body is:
 
 ```json
 {
   "UpdatePrefs": {
     "ControlURL": "https://controlplane.tailscale.com",
-    "WantRunning": true
+    "WantRunning": false
   }
 }
 ```
 
-The running preference is a masked update:
+The authentication role keeps the running preference false with a masked
+update:
 
 ```json
 {
@@ -119,6 +123,11 @@ The running preference is a masked update:
   "WantRunningSet": true
 }
 ```
+
+Only an explicit `ConnectTailnet` in the VPN role sends the same masked update
+with `WantRunning=true`. Starting interactive login or reauthentication in
+that extension revokes the allowance and returns the preference to false;
+browser success never reconnects automatically.
 
 Exit-node selection and disablement use a separate masked update:
 

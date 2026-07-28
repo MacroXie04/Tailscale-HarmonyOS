@@ -10,9 +10,11 @@ The narrow API 21 target result is limited to signed diagnostic-HAP launch,
 source-built Go runtime load, runtime identity, and target-harness startup. The
 tested emulator did not supply the system third-party VPN authorization
 component, never invoked the VPN extension's `onCreate`, and issued no TUN
-descriptor. HUKS persistence, protected Tailscale sockets, authentication,
-route/DNS application, packet forwarding, and Exit Node behavior therefore
-remain unverified on a target.
+descriptor. HUKS persistence, authentication-role browser login, protected
+VPN-role sockets, route/DNS application, packet forwarding, and Exit Node
+behavior therefore remain unverified on a target. The missing VPN component
+still blocks VPN validation, but login no longer structurally requires VPN
+authorization.
 
 Security controls described as “implemented” below are source and
 host/compile claims unless a row explicitly says otherwise.
@@ -25,11 +27,12 @@ host/compile claims unless a row explicitly says otherwise.
 | Control-plane session state | Same secure-state callback path; no Preferences, plaintext JSON, or source fallback |
 | Authentication URL | Strict browser validation, minimum in-memory lifetime, query/fragment redaction |
 | TUN packet contents | Native/Go packet buffers only; no ArkTS payload delivery, persistence, or payload logging |
-| Outer transport sockets | Mandatory platform hook to `VpnConnection.protect` before use |
+| Outer transport sockets | VPN role: mandatory platform hook to `VpnConnection.protect`; authentication role: physical network only while no app VPN exists, with no protect callback |
 | Router, DNS, and physical-network state | Bounded schema-1 messages and strict address/domain validation |
 | LocalAPI data | Fixed method/path/body/response/timeout limits and explicit buffer ownership |
 | Engine callbacks | Generation scoping, bounded queues, finite completion deadlines, stale-event rejection |
-| UI/extension process boundary | Same-bundle CommonEvent targeting and publisher filtering, strict schema-1 decoding, request/host correlation, finite timeouts, and bounded snapshots |
+| UI/extension process boundary | Same-bundle CommonEvent targeting and publisher filtering, strict schema-1 decoding, request/host correlation, finite timeouts, bounded snapshots, and no identity transfer |
+| Native state ownership | Strict coordinator teardown plus app-private owner-only lock file and exclusive cross-process `fcntl` lock |
 | Upstream and toolchain inputs | Exact revisions, checksums, offline build mode, export allowlist, unchanged-submodule checks |
 
 Peer names, device addresses, health state, and LocalAPI responses can still be
@@ -42,25 +45,33 @@ minimize them.
 flowchart LR
   User["User and system VPN authorization"]
   UI["UI process / ArkUI"]
+  Auth["Authentication-role coordinator<br/>no VPN platform authority"]
   IPC["Bundle-targeted CommonEvent"]
-  Extension["VPN extension process / coordinator"]
-  Platform["HUKS, NetworkKit, VpnConnection"]
+  Extension["VPN-role extension / coordinator"]
+  Platform["HUKS + NetworkKit"]
+  VpnPlatform["VpnConnection"]
   Native["Node-API / C++ bridge"]
   Go["Go LocalBackend / wgengine"]
   Kernel["HarmonyOS VPN service and kernel"]
   Network["Control, DERP, peers, DNS"]
   Files["App-private encrypted blobs"]
+  Lock["0600 state-directory fcntl lock"]
 
   User --> UI
+  UI <--> Auth
   UI <--> IPC
   IPC <--> Extension
+  Auth <--> Native
+  Auth <--> Platform
   Extension <--> Native
   Extension <--> Platform
+  Extension <--> VpnPlatform
   Native <--> Go
   Go <--> Network
-  Platform <--> Kernel
+  VpnPlatform <--> Kernel
   Go <--> Kernel
   Platform <--> Files
+  Native --- Lock
 ```
 
 Every value crossing ArkTS/Node-API, C ABI, LocalAPI, backend notification,
@@ -76,9 +87,24 @@ not exposed to C or ArkTS.
 ## Cross-process application control
 
 HarmonyOS runs the UIAbility and VPN extension in separate processes. The
-extension process alone owns the coordinator, native engine, HUKS service,
-`VpnConnection`, LocalAPI client, and TUN descriptor. UI-process statics are
-not used as a lifecycle or security boundary.
+current native owner is role-dependent:
+
+- while disconnected, the UI process may own an authentication coordinator,
+  LocalAPI client, native engine, and HUKS service;
+- that role owns no `VpnConnection`, TUN descriptor, route/DNS callback, or
+  socket-protection callback;
+- after **Connect**, only the extension process may own the VPN coordinator,
+  native engine, HUKS service, `VpnConnection`, LocalAPI client, and TUN; and
+- UI-process statics are not used as a cross-process exclusion boundary.
+
+Before system VPN startup, the authentication coordinator must verify
+`WantRunning=false`, stop/destroy its engine, and release all callbacks. Native
+creation independently acquires
+`.tailscale-harmony-engine.lock`: `O_NOFOLLOW`, regular single-link
+validation, forced owner-only `0600`, and a non-blocking exclusive `fcntl`
+write lock held until destroy. A conflict fails with `AlreadyRunning`.
+Identity state remains in HUKS-backed storage and is never sent to the
+extension.
 
 The production bridge uses app-namespaced CommonEvents for commands, state,
 authentication requests, and authentication results. Publishers set the
@@ -113,18 +139,24 @@ being presented as live. The first accepted message from a new host causes the
 UI's current foreground state to be replayed; an extension-local startup epoch
 prevents a destroyed or superseded initialization from publishing late state.
 
-The one sensitive exception is a validated interactive authentication URL.
-It crosses only the same-bundle auth-request event, remains in memory, is
-bounded to 4096 characters, and is never copied into a state snapshot or
-diagnostic detail. The UI requires a foreground ability and rechecks the
-allowed scheme before `openLink`; it returns only a correlated success/failure
-result. Browser acceptance still is not authentication proof.
+`HostStopping` authorizes automatic authentication-owner recovery only when
+its coordinator snapshot has lifecycle `Stopped`. That clean state is proof
+that system cleanup released the extension engine. An ambiguous host loss,
+`Stopping`, or failed-closed snapshot does not authorize a second owner.
 
-These controls are build verified, not target verified. The IPC Hypium test
-sources type-check through `UnitTestBuild`, but their assertions did not run.
-Target acceptance must exercise separate-process restart, subscriber timing,
-duplicate/stale events, publisher filtering, timeouts, background browser
-denial, and payload bounds.
+The normal login-before-VPN URL stays within the UI process, remains in
+memory, and is bounded to 4096 characters. If the extension later requires
+reauthentication, the validated URL crosses only the same-bundle auth-request
+event. In both cases the UI requires a foreground ability, rechecks the
+allowed scheme before `openLink`, and never copies URL details into a snapshot
+or diagnostic. Browser acceptance still is not authentication proof.
+
+The established IPC controls are build verified, not target verified. The IPC
+Hypium test sources type-check through `UnitTestBuild`, but their assertions
+did not run. The new role handoff is implemented but needs its complete gate
+rerun. Target acceptance must also exercise separate-process restart,
+subscriber timing, duplicate/stale events, publisher filtering, timeouts,
+background browser denial, payload bounds, and lock contention.
 
 ## Secure identity state
 
@@ -157,6 +189,12 @@ unavailable. The volatile Go memory store exists only for identity-free host
 diagnostics while `platformReady` remains false; mutating LocalAPI operations
 are rejected in that mode.
 
+Both production roles use this store. The exclusive native state-directory
+lock prevents their LocalBackends and secure-store callbacks from operating
+concurrently. The lock file contains no key, token, identity, or ownership
+metadata; the open descriptor is the capability, and process death releases
+the kernel lock.
+
 Target validation is still required for HUKS key availability, application
 upgrade, reboot, device lock/unlock, backup/restore, reinstall, multi-user
 behavior, storage exhaustion, interrupted rename, corrupt blob recovery, and
@@ -169,6 +207,7 @@ See [HUKS state store](huks-state-store.md).
 Interactive login is driven by backend state and LocalAPI, not by an embedded
 auth key. The login controller:
 
+- starts and keeps authentication `WantRunning=false`;
 - validates control-server and browser URLs before use;
 - permits normal HTTPS URLs and allows local HTTP only behind an explicit
   diagnostic opt-in;
@@ -176,7 +215,19 @@ auth key. The login controller:
 - keeps login work bound to the current engine generation;
 - supports foreground return, URL reopening, cancellation, disconnect, logout,
   and saved-profile recovery; and
-- never treats browser launch alone as authenticated state.
+- never treats browser launch alone as authenticated state;
+- publishes `SignedIn` only for a saved identity while VPN remains
+  disconnected; and
+- requires **Connect** before the extension may set `WantRunning=true`.
+
+The same explicit-connect rule applies when an already-running extension needs
+interactive login or reauthentication. Beginning that browser flow revokes the
+previous running allowance and persists `WantRunning=false`; successful
+authentication does not reconnect until another **Connect**.
+
+Exit Node selection in `SignedIn` is a saved preference only. It creates no
+TUN/default route and cannot become an active or public-egress claim until the
+VPN role confirms the protected data path.
 
 Authentication URLs, auth keys, tokens, and fragments must never be logged,
 persisted, analytics-tracked, copied into screenshots, or included in
@@ -185,8 +236,10 @@ messages at 4096 bytes; ArkTS applies a second diagnostic redactor.
 
 LocalAPI accepts only a relative `/localapi/v0/` path with no dot segments or
 backslashes. The ABI bounds method, path, request body, response body, content
-type, and timeout. Writes require `platformReady`; the streaming watch endpoint
-is prohibited because notifications use a dedicated bounded ABI.
+type, and timeout. Writes require role-appropriate `platformReady`: secure
+state for authentication, and the full protection/reconfiguration/secure
+callback set for VPN. The streaming watch endpoint is prohibited because
+notifications use a dedicated bounded ABI.
 
 See [authentication flow](authentication-flow.md) and
 [LocalAPI contract](localapi-contract.md).
@@ -212,21 +265,26 @@ real-kernel behavior remain target requirements.
 ## Outer-socket protection
 
 The OpenHarmony Tailscale patch routes engine socket creation through one
-process-owned `netns` protection hook. The production coordinator allocates a
-`VpnConnection` protection context before engine creation, installs all
-platform callbacks, marks the platform ready, and only then starts
-`LocalBackend`.
+process-owned `netns` hook. Its behavior is role-specific:
 
-Every initial and rebound control HTTPS, DERP, STUN, endpoint discovery,
+- authentication owns no app VPN, so its control-plane sockets use the
+  physical network directly and the hook never invokes
+  `VpnConnection.protect`; and
+- VPN allocates a `VpnConnection` protection context before engine creation,
+  installs all platform callbacks, marks the platform ready, and only then
+  starts `LocalBackend`.
+
+Every initial and rebound VPN-role control HTTPS, DERP, STUN, endpoint discovery,
 DNS-bootstrap, and WireGuard UDP outer socket must call
 `VpnConnection.protect`. The hook refuses a socket while `platformReady` is
 false. An invalid fd, stale generation, unavailable connection, timeout, or
 platform `protect` failure enters a fail-closed path and prevents or stops
 engine forwarding.
 
-This ordering is essential: allowing even an initial unprotected connection
-before installing a default route can turn that connection into recursive VPN
-traffic later.
+This VPN-role ordering is essential: allowing even an initial unprotected
+connection before installing a default route can turn that connection into
+recursive VPN traffic later. It does not apply to the earlier authentication
+owner, which must be fully destroyed before any app VPN route is requested.
 
 The implementation and host callback behavior exist, but the tested emulator
 never created a VPN session. No target socket-protection claim is made.
@@ -269,9 +327,12 @@ See [VPN reconfiguration](vpn-reconfiguration.md) and
 
 ## Exit Node policy
 
-Selecting an Exit Node updates backend preferences, but selection is not
-equivalent to active protection. The UI/state layer may report an active Exit
-Node only after generation-matched evidence confirms:
+After `SignedIn`, selecting an Exit Node may update backend preferences in the
+authentication role while `WantRunning=false`. No VPN permission, TUN, or
+route is created by that operation, and selection is not equivalent to active
+protection. The UI/state layer may report an active Exit Node only after
+**Connect** hands ownership to the VPN role and generation-matched evidence
+confirms:
 
 - the selected preference is present;
 - the VPN session is running;
@@ -302,7 +363,9 @@ Notification delivery is generation-scoped. Stopping a watcher waits for it to
 quiesce. Auth URL and error edges are not coalesced; replaceable snapshots may
 be coalesced in the bounded queue. Destroy disables new platform requests,
 cancels LocalAPI calls, waits for callbacks, detaches TUN, shuts down
-`LocalBackend`, closes the monitor/event bus, and releases the socket hook.
+`LocalBackend`, closes the monitor/event bus, releases the socket hook, and
+closes the state-lock descriptor. Authentication handoff requires this destroy
+result before extension startup. It has no TUN or OS VPN resource to release.
 
 Process death still depends on OS descriptor reclamation. Durable
 reconciliation across kill/reboot has not been target verified.
@@ -347,8 +410,12 @@ See [release security](release-security.md).
 
 | Failure | Required behavior |
 | --- | --- |
-| VPN authorization denied or unavailable | Explicit blocked/error state; no tunnel or connected claim |
-| Extension not created | Timeout/blocked evidence; no inferred VPN state |
+| VPN authorization denied after **Connect** | No tunnel or connected claim; restore the HUKS-backed `SignedIn` role only when extension ownership is absent |
+| VPN authorization exceeds two minutes | Request extension stop; restore the account only after successful `StopExtension` cleanup or clean `HostStopping` with lifecycle `Stopped` |
+| Clean system `HostStopping` with lifecycle `Stopped` | Treat extension ownership as released and automatically recover the authentication owner outside an active Connect handoff |
+| Extension ownership unresolved or host stop unclean | Do not restart authentication or create a second engine; report cleanup/ownership error |
+| Authentication/VPN state lock conflict | Engine creation fails with `AlreadyRunning`; never bypass the lock or copy identity through IPC |
+| Authentication role emits TUN/route/DNS/protect work | Reject the operation as a role violation; do not request VPN authorization implicitly |
 | Secure-store unavailable/corrupt/key missing | Engine stays stopped; no memory/plaintext fallback or silent identity replacement |
 | Initial or rebound socket protection fails | Startup or engine forwarding fails closed; retain OS VPN capture until an explicit stop if releasing it could expose cleartext |
 | TUN attach fails or ownership is uncertain | Detach synchronously before destroying the OS connection; otherwise retain fail-closed cleanup state |
@@ -364,10 +431,11 @@ See [release security](release-security.md).
 
 ## Release boundary
 
-The production entry path is implemented and build verified, but it is not
-target verified. Do not release this project as a functional VPN client until
-every mandatory gate in
+The established production entry path is build verified, and the
+authentication-before-VPN changes are implemented in source, but the combined
+flow is not target verified. Do not release this project as a functional VPN
+client until every mandatory gate in
 [end-to-end validation](end-to-end-validation.md) passes on a supported,
 authorized target. A compile, signed-HAP verification, Go runtime identity
-marker, browser launch, saved preference, or UI state is not a substitute for
-packet-path evidence.
+marker, browser launch, `SignedIn` state, saved Exit Node preference, or UI
+state is not a substitute for packet-path evidence.

@@ -58,11 +58,13 @@ type engineState struct {
 	lifecycle sync.Mutex
 	mu        sync.Mutex
 
-	callbacks      *platformCallbacks
-	stateDirectory string
-	stateStore     ipn.StateStore
-	secureStore    *callbackStateStore
-	logID          logid.PrivateID
+	callbacks       *platformCallbacks
+	stateDirectory  string
+	role            engineRuntimeRole
+	stateStore      ipn.StateStore
+	secureStore     *callbackStateStore
+	logID           logid.PrivateID
+	exclusiveLockFD int
 
 	phase         enginePhase
 	generation    uint64
@@ -82,18 +84,24 @@ var engineRegistry = struct {
 func newEngineState(
 	callbacks *platformCallbacks,
 	stateDirectory string,
+	role engineRuntimeRole,
 ) (*engineState, error) {
+	if callbacks == nil || !validEngineRuntimeRole(role) {
+		return nil, errors.New("invalid engine runtime role")
+	}
 	logID, err := logid.NewPrivateID()
 	if err != nil {
 		return nil, fmt.Errorf("create log ID: %w", err)
 	}
 	state := &engineState{
-		callbacks:      callbacks,
-		stateDirectory: stateDirectory,
-		logID:          logID,
-		phase:          phaseCreated,
+		callbacks:       callbacks,
+		stateDirectory:  stateDirectory,
+		role:            role,
+		logID:           logID,
+		exclusiveLockFD: -1,
+		phase:           phaseCreated,
 	}
-	if callbacks.havePlatformServices() {
+	if callbacks.haveSecureStore() {
 		store := &callbackStateStore{callbacks: callbacks}
 		state.stateStore = store
 		state.secureStore = store
@@ -102,6 +110,9 @@ func newEngineState(
 		// is usable only while platformReady is false; mutating LocalAPI calls
 		// and platform readiness are rejected without the secure callbacks.
 		state.stateStore = new(mem.Store)
+	}
+	if err := acquireExclusiveEngineLock(state, stateDirectory); err != nil {
+		return nil, err
 	}
 	return state, nil
 }
@@ -129,6 +140,34 @@ func unregisterEngine(id uint64) {
 
 func (state *engineState) logf() logger.Logf {
 	return state.callbacks.logger()
+}
+
+func (state *engineState) haveRequiredPlatformServices() bool {
+	if state.role.isAuthentication() {
+		return state.callbacks.haveSecureStore()
+	}
+	return state.callbacks.havePlatformServices()
+}
+
+func (state *engineState) configurePlatformDataPath(
+	config *wgengine.Config,
+) (*detachableTUN, *platformRouter) {
+	if state.role.isAuthentication() {
+		// Nil selects Tailscale's in-memory fake device/router/DNS adapters.
+		// No OS TUN descriptor or platform route/DNS callback exists in this
+		// role, even if a caller accidentally asks LocalBackend to run.
+		return nil, nil
+	}
+	tunDevice := newDetachableTUN(defaultTUNMTU)
+	routerAdapter := newPlatformRouter(
+		state.callbacks,
+		state.platformReady.Load,
+	)
+	config.Tun = tunDevice
+	config.Router = routerAdapter.callback
+	config.DNS = routerAdapter.callback
+	config.ReconfigureVPN = routerAdapter.reconfigure
+	return tunDevice, routerAdapter
 }
 
 func (state *engineState) start() int32 {
@@ -195,23 +234,20 @@ func (state *engineState) buildBackend(generation uint64) (_ *backendRuntime, re
 		}
 	}()
 
-	tunDevice := newDetachableTUN(defaultTUNMTU)
 	dialer := new(tsdial.Dialer)
-	routerAdapter := newPlatformRouter(state.callbacks, state.platformReady.Load)
+	engineConfig := wgengine.Config{
+		Dialer:        dialer,
+		SetSubsystem:  system.Set,
+		NetMon:        monitor,
+		HealthTracker: system.HealthTracker.Get(),
+		Metrics:       system.UserMetricsRegistry(),
+		EventBus:      system.Bus.Get(),
+		ExtraRootCAs:  system.ExtraRootCAs,
+	}
+	tunDevice, routerAdapter :=
+		state.configurePlatformDataPath(&engineConfig)
 
-	engine, err := wgengine.NewUserspaceEngine(logf, wgengine.Config{
-		Tun:            tunDevice,
-		Router:         routerAdapter.callback,
-		DNS:            routerAdapter.callback,
-		ReconfigureVPN: routerAdapter.reconfigure,
-		Dialer:         dialer,
-		SetSubsystem:   system.Set,
-		NetMon:         monitor,
-		HealthTracker:  system.HealthTracker.Get(),
-		Metrics:        system.UserMetricsRegistry(),
-		EventBus:       system.Bus.Get(),
-		ExtraRootCAs:   system.ExtraRootCAs,
-	})
+	engine, err := wgengine.NewUserspaceEngine(logf, engineConfig)
 	if err != nil {
 		return nil, fmt.Errorf("create userspace engine: %w", err)
 	}
@@ -223,26 +259,31 @@ func (state *engineState) buildBackend(generation uint64) (_ *backendRuntime, re
 	}()
 	system.Set(engine)
 
-	netstackImpl, err := netstack.Create(
-		logf,
-		system.Tun.Get(),
-		engine,
-		system.MagicSock.Get(),
-		dialer,
-		system.DNSManager.Get(),
-		system.ProxyMapper(),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("create netstack: %w", err)
+	var netstackImpl *netstack.Impl
+	if !state.role.isAuthentication() {
+		netstackImpl, err = netstack.Create(
+			logf,
+			system.Tun.Get(),
+			engine,
+			system.MagicSock.Get(),
+			dialer,
+			system.DNSManager.Get(),
+			system.ProxyMapper(),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("create netstack: %w", err)
+		}
+		system.Set(netstackImpl)
+		// HarmonyOS is a client. The kernel/VpnConnection path owns local IPs,
+		// and this app must not advertise itself as an exit/subnet router.
+		netstackImpl.ProcessLocalIPs = false
+		netstackImpl.ProcessSubnets = false
 	}
-	system.Set(netstackImpl)
-	// HarmonyOS is a client. The kernel/VpnConnection path owns local IPs,
-	// and this app must not advertise itself as an exit/subnet router.
-	netstackImpl.ProcessLocalIPs = false
-	netstackImpl.ProcessSubnets = false
 	system.NetstackRouter.Set(false)
 
-	system.Tun.Get().Start()
+	if tunDevice != nil {
+		system.Tun.Get().Start()
+	}
 	localBackend, err := ipnlocal.NewLocalBackend(
 		logf,
 		state.logID.Public(),
@@ -252,10 +293,12 @@ func (state *engineState) buildBackend(generation uint64) (_ *backendRuntime, re
 	if err != nil {
 		return nil, fmt.Errorf("create LocalBackend: %w", err)
 	}
-	if err := netstackImpl.Start(localBackend); err != nil {
-		localBackend.Shutdown()
-		engineOwned = false
-		return nil, fmt.Errorf("start netstack: %w", err)
+	if netstackImpl != nil {
+		if err := netstackImpl.Start(localBackend); err != nil {
+			localBackend.Shutdown()
+			engineOwned = false
+			return nil, fmt.Errorf("start netstack: %w", err)
+		}
 	}
 
 	handler := localapi.NewHandler(localapi.HandlerConfig{
@@ -349,7 +392,9 @@ func (state *engineState) stopLocked() int32 {
 	runtimeState.watcher.stop()
 	runtimeState.apiCancel()
 	runtimeState.apiCalls.Wait()
-	_ = runtimeState.tun.detach()
+	if runtimeState.tun != nil {
+		_ = runtimeState.tun.detach()
+	}
 	runtimeState.backend.Shutdown()
 	_ = runtimeState.monitor.Close()
 	runtimeState.system.Bus.Get().Close()
@@ -376,6 +421,7 @@ func (state *engineState) destroy() int32 {
 	state.generation++
 	state.mu.Unlock()
 	state.callbacks.close()
+	releaseExclusiveEngineLock(state)
 	return resultOK
 }
 
@@ -403,7 +449,9 @@ func (state *engineState) stopLockedWithoutLifecycle() int32 {
 	runtimeState.watcher.stop()
 	runtimeState.apiCancel()
 	runtimeState.apiCalls.Wait()
-	_ = runtimeState.tun.detach()
+	if runtimeState.tun != nil {
+		_ = runtimeState.tun.detach()
+	}
 	runtimeState.backend.Shutdown()
 	_ = runtimeState.monitor.Close()
 	runtimeState.system.Bus.Get().Close()
@@ -424,7 +472,7 @@ func (state *engineState) setPlatformReady(ready bool) int32 {
 	state.lifecycle.Lock()
 	defer state.lifecycle.Unlock()
 
-	if ready && !state.callbacks.havePlatformServices() {
+	if ready && !state.haveRequiredPlatformServices() {
 		return resultPlatformNotReady
 	}
 	state.mu.Lock()
@@ -440,14 +488,18 @@ func (state *engineState) setPlatformReady(ready bool) int32 {
 		return resultOK
 	}
 	if !ready {
-		_ = runtimeState.tun.detach()
+		if runtimeState.tun != nil {
+			_ = runtimeState.tun.detach()
+		}
 		runtimeState.system.MagicSock.Get().SetNetworkUp(false)
 		runtimeState.backend.DisconnectControl()
 		return resultOK
 	}
-	if err := runtimeState.router.reconfigure(); err != nil {
-		state.platformReady.Store(false)
-		return resultForError(err)
+	if runtimeState.router != nil {
+		if err := runtimeState.router.reconfigure(); err != nil {
+			state.platformReady.Store(false)
+			return resultForError(err)
+		}
 	}
 	runtimeState.backend.DebugRebind()
 	runtimeState.monitor.InjectEvent()
@@ -460,6 +512,9 @@ func (state *engineState) attachTUN(fd int, mtu int) int32 {
 
 	if fd < 0 || mtu < 576 || mtu > 65535 {
 		return resultInvalidArgument
+	}
+	if state.role.isAuthentication() {
+		return resultNotSupported
 	}
 	runtimeState, result := state.runningRuntime()
 	if result != resultOK {
@@ -485,6 +540,9 @@ func (state *engineState) detachTUN() int32 {
 	state.lifecycle.Lock()
 	defer state.lifecycle.Unlock()
 
+	if state.role.isAuthentication() {
+		return resultNotSupported
+	}
 	runtimeState, result := state.runningRuntime()
 	if result != resultOK {
 		return result
@@ -526,11 +584,16 @@ func (state *engineState) networkChanged(snapshot *physicalNetworkSnapshot) int3
 		runtimeState.monitor.InjectEvent()
 		return resultOK
 	}
-	applyPhysicalNetworkSnapshot(
-		*snapshot,
-		runtimeState.router,
-		runtimeState.monitor.InjectEvent,
-	)
+	if runtimeState.router == nil {
+		updatePhysicalDefaultRouteInterface(snapshot.interfaceName)
+		runtimeState.monitor.InjectEvent()
+	} else {
+		applyPhysicalNetworkSnapshot(
+			*snapshot,
+			runtimeState.router,
+			runtimeState.monitor.InjectEvent,
+		)
+	}
 	return resultOK
 }
 
@@ -543,6 +606,9 @@ func resultForError(err error) int32 {
 	}
 	if errors.Is(err, errSecureStore) {
 		return resultSecureStoreError
+	}
+	if errors.Is(err, errEngineLocked) {
+		return resultAlreadyRunning
 	}
 	var callbackError *platformError
 	if errors.As(err, &callbackError) {

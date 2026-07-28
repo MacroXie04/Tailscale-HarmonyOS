@@ -2,7 +2,8 @@ import { describe, expect, it } from '@ohos/hypium';
 import {
   EnginePhysicalNetworkSnapshot,
   EngineResultCode,
-  NativeEngineBridge
+  NativeEngineBridge,
+  NativeEngineRuntimeRole
 } from '../main/ets/native/NativeEngineBridge';
 import { util } from '@kit.ArkTS';
 
@@ -15,6 +16,8 @@ export default function nativeEngineBridgeTest(): void {
       expect(EngineResultCode.Cancelled).assertEqual(10);
       expect(EngineResultCode.PlatformNotReady).assertEqual(11);
       expect(EngineResultCode.SecureStoreError).assertEqual(12);
+      expect(NativeEngineRuntimeRole.Authentication).assertEqual(1);
+      expect(NativeEngineRuntimeRole.Vpn).assertEqual(2);
     });
 
     it('defensivelyCopiesBoundaryBytes', 0, () => {

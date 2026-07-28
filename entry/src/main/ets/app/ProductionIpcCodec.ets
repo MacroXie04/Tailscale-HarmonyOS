@@ -1932,6 +1932,8 @@ export class ProductionIpcCodec {
     switch (value) {
       case AuthenticationState.SignedOut:
         return AuthenticationState.SignedOut;
+      case AuthenticationState.SignedIn:
+        return AuthenticationState.SignedIn;
       case AuthenticationState.PreparingBackend:
         return AuthenticationState.PreparingBackend;
       case AuthenticationState.WaitingForAuthURL:

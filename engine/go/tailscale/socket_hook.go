@@ -12,6 +12,22 @@ var socketHookOwner = struct {
 	state *engineState
 }{}
 
+func (state *engineState) protectPhysicalSocket(fd int) error {
+	if state == nil {
+		return errPlatformNotReady
+	}
+	if state.role.isAuthentication() {
+		// The authentication process never owns an app VPN. Its control-plane
+		// sockets must therefore use the physical network directly and must
+		// not cross the VpnConnection.protect callback boundary.
+		return nil
+	}
+	if !state.platformReady.Load() {
+		return errPlatformNotReady
+	}
+	return state.callbacks.protectSocket(fd)
+}
+
 func acquirePlatformSocketHook(state *engineState) error {
 	socketHookOwner.Lock()
 	defer socketHookOwner.Unlock()

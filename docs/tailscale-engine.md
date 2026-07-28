@@ -17,7 +17,8 @@ The status terms below use the vocabulary in
 | Engine lifecycle, adapter, and ABI behavior | Implemented | Host Go/C/C++ tests exercise lifecycle, LocalAPI, notification, TUN, router/DNS, socket-protection, and platform-callback behavior. |
 | Production engine startup inside `TailVpnExtensionAbility` | Blocked | The available emulator did not present the third-party VPN authorization UI and never delivered `TailVpnExtensionAbility.onCreate`. |
 | HarmonyOS VPN creation and TUN attachment to the Go engine | Blocked | The extension did not start, so no system TUN descriptor reached the production engine. |
-| Authentication, tailnet connectivity, WireGuard traffic, DERP, MagicDNS, and exit-node traffic on target | Blocked | These paths depend on the unavailable extension/TUN gate and have no target execution evidence. |
+| Authentication-role login and persistence on target | Blocked | No production UI-process authentication engine ran; login no longer structurally depends on extension/TUN authorization. |
+| Tailnet connectivity, WireGuard traffic, DERP, MagicDNS, and exit-node traffic on target | Blocked | These data paths still depend on an authorized extension/TUN and have no target execution evidence. |
 
 The device evidence stops after the runtime identity marker and:
 
@@ -62,32 +63,34 @@ copied into this document because any rebuild changes them.
 
 ## Runtime ownership
 
-The native engine is process-owned by the VPN extension, not by the ArkUI page.
-`TailVpnExtensionAbility.onCreate` is the only production entry point that
-constructs the coordinator. This keeps the Go runtime, platform callback
-context, TUN descriptor, and VPN lifecycle under one owner.
+The native engine has two mutually exclusive production roles:
 
-HarmonyOS runs the UIAbility and VPN extension in separate processes. The UI
-therefore reaches the coordinator only through the bounded, same-bundle
-CommonEvent bridge. It receives decoded snapshots and command results, never
-an engine handle, LocalAPI object, HUKS value, packet buffer, or descriptor.
-The extension host serializes commands before invoking the coordinator.
+- `Authentication` runs in the UI process before VPN authorization. It owns
+  control-plane `LocalBackend`, LocalAPI, notifications, and HUKS callbacks
+  with `WantRunning=false`, but no TUN, netstack data path, route/DNS adapter,
+  or `VpnConnection.protect` callback.
+- `VPN` runs in `TailVpnExtensionAbility` only after **Connect**. It retains
+  the existing protected socket, router/DNS, netstack, TUN, and fail-closed
+  lifecycle.
 
-The intended startup order is:
+Both use the same app-private state directory. Engine creation opens the fixed
+`.tailscale-harmony-engine.lock` without following symlinks, validates it as a
+single-link regular file, forces mode `0600`, and holds an exclusive
+non-blocking `fcntl` lock until destroy. A competing role receives
+`AlreadyRunning`.
 
-1. Register native event and platform-request handlers.
-2. Allocate a `VpnConnection` protection context and verify that the secure
-   store is available.
-3. Create the engine while platform services are not yet marked ready.
-4. Bind the new engine generation and mark platform callbacks ready.
-5. Start the Go engine and construct the userspace engine, netstack,
-   `LocalBackend`, and LocalAPI handler.
-6. Flush any TUN work staged by the initial router/DNS callbacks.
-7. Enable generation-scoped notification watching.
-8. Recover a saved profile or allow a new interactive login.
+The authentication coordinator must verify `WantRunning=false`, stop and
+destroy the engine, and release the lock before `ProductionRuntime` requests
+VPN authorization. The extension then acquires the lock and recovers the same
+HUKS-backed identity. Identity values never cross CommonEvent.
 
-Login and profile operations are rejected until the coordinator is ready and
-bound to the current engine generation.
+VPN authorization is bounded to two minutes. On timeout, the UI requests
+extension stop and does not create another engine until either
+`StopExtension` confirms cleanup or a clean `HostStopping` snapshot reports
+lifecycle `Stopped`. The same clean event after system-driven cleanup
+automatically restores the authentication owner. Interactive login or
+reauthentication inside the extension also resets `WantRunning=false` and
+requires another explicit **Connect**.
 
 ## Engine contents
 
@@ -95,12 +98,14 @@ One engine generation constructs a `tsd.System` containing:
 
 - a callback-backed secure state store;
 - the OpenHarmony physical-network monitor;
-- a protected `tsdial.Dialer`;
-- a detachable HarmonyOS TUN device;
+- a `tsdial.Dialer`;
 - `wgengine.NewUserspaceEngine`;
-- the Tailscale netstack;
 - `ipnlocal.LocalBackend`; and
 - an in-process LocalAPI handler and notification watcher.
+
+The VPN role additionally installs the protected socket path, detachable
+HarmonyOS TUN, platform router/DNS callbacks, and Tailscale netstack. The
+authentication role omits all of those data-path adapters.
 
 The HarmonyOS application is a client. The netstack is configured with
 `ProcessLocalIPs=false`, `ProcessSubnets=false`, and
@@ -113,10 +118,13 @@ The application-facing request and event boundaries are documented in
 
 ## Platform readiness and protected sockets
 
-`platformReady` is a security gate, not a synonym for "Go started."
+`platformReady` is a role-aware security gate, not a synonym for "Go
+started."
 
-- Setting it to `true` requires the socket-protection, VPN-reconfiguration,
-  and secure-store platform services.
+- Authentication readiness requires secure-store services and never calls
+  TUN/router/DNS/protect callbacks.
+- VPN readiness requires socket-protection, VPN-reconfiguration, and
+  secure-store platform services.
 - OpenHarmony installs a process socket hook before `LocalBackend` starts.
   Every outer control, DERP, STUN, WireGuard, and DNS socket must pass through
   `VpnConnection.protect`.
@@ -126,7 +134,8 @@ The application-facing request and event boundaries are documented in
   disconnects control.
 - Only one engine may own the process-wide OpenHarmony socket hook.
 
-The VPN protection context is allocated before `VpnConnection.create`.
+The following protection context applies only to the VPN role. It is allocated
+before `VpnConnection.create`.
 HarmonyOS permits `protect()` at this stage, allowing initial engine sockets
 to be excluded before any VPN route can capture them.
 
@@ -223,13 +232,13 @@ by normal stop, or an explicit user-authorized disconnect/logout.
 
 ## C ABI summary
 
-The stable C boundary is ABI 1.1.0 (`0x01001000`). It exposes opaque engine
+The stable C boundary is ABI 1.2.0 (`0x01002000`). It exposes opaque engine
 handles and fixed-width result codes; no Go pointer or C++ implementation type
 crosses it.
 
 Major operation groups are:
 
-- create, start, stop, and destroy;
+- role-aware create, start, stop, and destroy;
 - set platform readiness;
 - attach and detach a TUN;
 - start and stop notification watching;
@@ -243,17 +252,19 @@ to ArkTS; it must not invoke ordinary Node-API directly from those threads.
 
 ## Remaining target gates
 
-The next device run must first produce the system VPN authorization surface
-and deliver `TailVpnExtensionAbility.onCreate`. Only then can it validate:
+The next device run can validate authentication before the system VPN gate:
 
-1. separate-process IPC host readiness and state delivery;
-2. production coordinator initialization;
-3. protected initial sockets;
-4. secure-state callbacks;
-5. `VpnConnection.create` and TUN attachment;
-6. repeated attach/detach and shutdown;
-7. authentication and profile recovery;
-8. peer and MagicDNS reachability; and
-9. exit-node routing and leak checks.
+1. UI-process authentication startup without VPN permission or VPN callbacks;
+2. browser login to `SignedIn` with `WantRunning=false`;
+3. HUKS identity and disconnected Exit Node preference recovery;
+4. strict coordinator destroy and state-lock release on **Connect**;
+5. VPN approval/denial, two-minute timeout cleanup evidence, and extension
+   host readiness;
+6. extension recovery of the same identity, explicit-connect
+   reauthentication, and protected initial sockets;
+7. clean `HostStopping` automatic account-owner recovery;
+8. `VpnConnection.create`, TUN attachment, repeated detach, and shutdown;
+9. peer and MagicDNS reachability; and
+10. Exit Node routing and leak checks.
 
 Until those observations exist, P4-P6 target behavior remains `Blocked`.

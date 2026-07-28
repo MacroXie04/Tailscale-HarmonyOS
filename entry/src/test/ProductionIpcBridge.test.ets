@@ -33,7 +33,9 @@ import {
 } from '../main/ets/app/ProductionClientStatePolicy';
 import {
   ProductionExtensionEpochGate,
-  ProductionHostObservationGate
+  ProductionHostObservationGate,
+  ProductionHostStopRecoveryGate,
+  ProductionHostTeardownGate
 } from '../main/ets/app/ProductionRuntimeGates';
 import {
   ProductionIpcStateAdmission,
@@ -230,6 +232,43 @@ export default function productionIpcBridgeTest(): void {
         1))).assertTrue();
     });
 
+    it('retainsCleanTeardownEvidenceObservedAfterAStartCheckpoint',
+      0, () => {
+        const gate: ProductionHostTeardownGate =
+          new ProductionHostTeardownGate();
+        const beforeStart: number = gate.checkpoint();
+
+        gate.observe(true);
+        expect(gate.hasCleanStopAfter(beforeStart)).assertTrue();
+
+        const afterCleanStop: number = gate.checkpoint();
+        expect(gate.hasCleanStopAfter(afterCleanStop)).assertFalse();
+        gate.observe(false);
+        expect(gate.hasCleanStopAfter(afterCleanStop)).assertFalse();
+        gate.observe(true);
+        expect(gate.hasCleanStopAfter(afterCleanStop)).assertTrue();
+      });
+
+    it('defersCleanHostStopRecoveryUntilConnectFinishes',
+      0, () => {
+        const gate: ProductionHostStopRecoveryGate =
+          new ProductionHostStopRecoveryGate();
+
+        expect(gate.observeHostStopping(
+          true, false, true, true)).assertFalse();
+        expect(gate.finishConnect(
+          false, true, false)).assertTrue();
+        expect(gate.finishConnect(
+          false, true, false)).assertFalse();
+
+        expect(gate.observeHostStopping(
+          true, false, true, true)).assertFalse();
+        expect(gate.finishConnect(
+          true, true, false)).assertFalse();
+        expect(gate.observeHostStopping(
+          true, true, false, true)).assertFalse();
+      });
+
     it('roundTripsSnapshotsAsConcreteRedactedModels', 0, () => {
       const decoded: ProductionApplicationSnapshot =
         ProductionIpcCodec.decodeSnapshot(
@@ -290,7 +329,7 @@ export default function productionIpcBridgeTest(): void {
     it('offersReconnectForSavedProfilesThatAreExplicitlyPaused', 0, () => {
       const authentication: AuthenticationStateSnapshot =
         new AuthenticationStateSnapshot(
-          AuthenticationState.Connecting,
+          AuthenticationState.SignedIn,
           'profile-1',
           'Saved User',
           'example.ts.net',
@@ -311,6 +350,30 @@ export default function productionIpcBridgeTest(): void {
         .assertTrue();
       expect(ProductionClientStatePolicy.isConnected(authentication, vpn))
         .assertFalse();
+
+      const base: ApplicationStateSnapshot =
+        new ApplicationStateStore(100).snapshot();
+      const application: ApplicationStateSnapshot =
+        new ApplicationStateSnapshot(
+          base.revision,
+          base.updatedAtMs,
+          base.engineGeneration,
+          base.vpnGeneration,
+          base.engine,
+          authentication,
+          vpn,
+          base.tailnet,
+          base.network,
+          base.exitNode,
+          base.health,
+          base.diagnostics,
+          base.operations);
+      const decoded: ProductionApplicationSnapshot =
+        ProductionIpcCodec.decodeSnapshot(
+          ProductionIpcCodec.encodeSnapshot(
+            productionSnapshot(application)));
+      expect(decoded.application.authentication.state)
+        .assertEqual(AuthenticationState.SignedIn);
     });
 
     it('redactsHealthWarningUrlsAndKeysBeforeUiHandoff', 0, () => {

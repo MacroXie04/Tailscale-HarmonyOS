@@ -14,7 +14,7 @@ claim that exit-node selection or traffic works on HarmonyOS.
 | Candidate and preference decoding from LocalAPI | Build verified | Status and preference models compile for advertised candidates and current selection; decoder test sources type-check. |
 | OpenHarmony route-all and LAN-route backend behavior | Build verified | The controlled Tailscale patch enables mobile route defaults and upstream exit-node LAN-route calculation for the explicit OpenHarmony identity. |
 | Sending an exit-node preference through the typed LocalAPI client | Build verified | The client sends all four masked fields and decodes the returned preference. |
-| Exit-node UI/runtime controls | Build verified | Same-bundle IPC commands for select, disable, and LAN access compile; target command delivery and route convergence remain unverified. |
+| Exit-node UI/runtime controls | Implemented | The UI authentication coordinator can save select/disable/LAN preferences while disconnected; the VPN role retains bounded IPC control after Connect. Complete new-flow gate rerun and target convergence remain. |
 | Default-route exit-node traffic on target | Blocked | The emulator never started the VPN extension or supplied a production TUN. |
 | Public egress, DNS, LAN access, IPv6 leak, and recovery validation on target | Blocked | No exit-node configuration or traffic was exercised. |
 
@@ -89,11 +89,15 @@ The typed LocalAPI client sends these objects and requires a `200` JSON
 preference response. An accepted preference response is only control-plane
 state; it is not evidence that a default route or packet path is active.
 
-The UI sends selection, disablement, and LAN-access changes as bounded
-request-ID-correlated commands to the extension process. The extension
-validates the candidate or current selection and issues the typed LocalAPI
-update. A CommonEvent command result is still only an operation result; the UI
-must wait for a newer settled snapshot before presenting an active route.
+While `SignedIn` and disconnected, the UI calls the authentication coordinator
+directly. It validates the candidate/current selection and issues the typed
+LocalAPI update with `WantRunning=false`. The preference is persisted through
+the same HUKS-backed state used by the later extension.
+
+After **Connect**, selection, disablement, and LAN-access changes use bounded
+request-ID-correlated commands to the extension process. In either role an
+accepted preference response is only an operation result. The UI must wait for
+a newer settled VPN-role snapshot before presenting an active route.
 
 ## Activation state
 
@@ -102,7 +106,7 @@ The exit-node activation vocabulary is:
 | State | Meaning |
 | --- | --- |
 | `Disabled` | No requested ID, no backend preference, and no default route. |
-| `Selecting` | The request is valid but backend or route convergence is still pending. |
+| `Selecting` | The request is valid but backend or route convergence is pending; while disconnected it also means the preference is saved for the next Connect. |
 | `Active` | Preference, protected VPN route, peer path, and data plane all agree. |
 | `DegradedFailClosed` | The selected peer or protected data plane became unavailable. |
 | `ErrorFailClosed` | Backend preference or route state contradicts the settled request. |
@@ -138,6 +142,11 @@ fail-closed error.
 `publicEgressVerified` is tracked separately. An activation can be `Active`
 while saying public egress has not yet been verified; it must not be presented
 as a successful public-IP change until a target traffic test proves it.
+
+With `WantRunning=false`, a confirmed non-empty preference remains
+`Selecting` with no active route, data plane, or public-egress claim. Pressing
+**Connect** performs the authentication-to-VPN owner handoff; only the VPN role
+may turn that saved preference into the evidence sequence above.
 
 ## Disable and failure behavior
 
@@ -206,8 +215,8 @@ routing works.
 
 ## Remaining integration and verification gates
 
-The source path now includes typed preference updates and production UI/runtime
-controls. It still must:
+The source path now includes typed preference updates, disconnected selection,
+and production UI/runtime controls. It still must:
 
 1. keep status, preference, VPN, route, peer, and data-plane observations
    generation-matched before reporting `Active`;
@@ -222,14 +231,17 @@ controls. It still must:
 
 A target exit-node claim requires:
 
-1. selecting an advertised stable ID;
-2. observing backend preference confirmation;
-3. applying protected IPv4 and IPv6-safe default routing;
-4. verifying socket protection for outer transport;
-5. verifying public egress through the selected peer;
-6. verifying DNS behavior;
-7. testing LAN access both disabled and enabled;
-8. testing candidate loss, key expiry, network changes, and app restart; and
-9. proving disable/logout leaves no stale route and no fail-open interval.
+1. signing in without VPN authorization and selecting an advertised stable ID
+   while disconnected;
+2. observing backend preference confirmation with `WantRunning=false`, no
+   TUN/default route, and no active claim;
+3. pressing **Connect** and recovering that preference in the VPN role;
+4. applying protected IPv4 and IPv6-safe default routing;
+5. verifying socket protection for outer transport;
+6. verifying public egress through the selected peer;
+7. verifying DNS behavior;
+8. testing LAN access both disabled and enabled;
+9. testing candidate loss, key expiry, network changes, and app restart; and
+10. proving disable/logout leaves no stale route and no fail-open interval.
 
 All target exit-node gates are currently `Blocked`.

@@ -20,9 +20,11 @@ the tested emulator never created a VPN extension or TUN.
 
 ## Current evidence boundary
 
-Host/native tests and API 21 compilation pass for the P2–P6 implementation.
-The ArkTS `UnitTestBuild` type-checks its test sources, but local Hypium
-assertions did not execute.
+The current rerun passes the Go host tests, strict OpenHarmony ARM64 engine
+build and ABI inspection, native C/C++ tests, and API 21 ArkTS
+`UnitTestBuild`, including the authentication-before-VPN role, `SignedIn`
+state, strict state-lock handoff, and teardown-recovery sources. The ArkTS test
+sources type-check, but local Hypium assertions did not execute.
 
 The signed ARM64 API 21 emulator run proved only:
 
@@ -37,6 +39,11 @@ lacked the third-party system VPN authorization dialog/bundle and never
 delivered `TailVpnExtensionAbility.onCreate`. No `P2_TUN_READ_PASS`,
 `P2_LIFECYCLE_PASS`, resource sample, or later P4–P6 target marker exists.
 
+That historical diagnostic sequence predates the production login-first flow.
+It remains evidence that the emulator cannot validate the VPN role, but it
+does not establish that browser login structurally requires VPN authorization.
+No target run has exercised the new authentication role.
+
 Only the narrowly qualified Go runtime rows below are device verified.
 
 ## Status matrix
@@ -48,7 +55,10 @@ Only the narrowly qualified Go runtime rows below are device verified.
 | Production signed-HAP install and launch | Blocked | `hdc` reported no target and explicit local emulator reconnect failed; no production install/launch claim |
 | Engine-mode UI routing | Build verified | `Tailscale` selects the production page; `Stub`/`GoProbe` select diagnostics |
 | Cross-process UI/extension bridge | Build verified | Schema-1 same-bundle CommonEvent endpoints and ordering/truncation test sources type-check; Hypium assertions and target delivery remain unverified |
-| Production ArkUI actions and status | Build verified | Login, profiles, disconnect/logout, peer state, and Exit Node controls compile |
+| Production ArkUI actions and status | Build verified | Login-first, `SignedIn`, profiles, connect/disconnect/logout, peer state, and Exit Node controls pass API 21 source compilation; Hypium assertions and target execution remain |
+| UI-process authentication role | Build verified | HUKS/LocalAPI with `WantRunning=false` and no TUN/router/DNS/protect callbacks passes host/native and API 21 compile gates; target execution remains |
+| Authentication-to-VPN owner handoff | Build verified | Coordinator teardown, retained cleanup barriers, and the fixed `0600` exclusive `fcntl` lock pass applicable host/native and API 21 compile gates |
+| Extension stop recovery | Build verified | Two-minute authorization cleanup and clean/deferred `HostStopping` recovery sources and regression tests compile; target lifecycle execution remains |
 | P0/P2 isolated diagnostic path | Build verified | Retained for Stub/GoProbe target gates; it is not a tailnet client |
 | Pinned Tailscale core | Implemented | `v1.98.9` at exact locked commit; build verifies unchanged submodule |
 | OHOS Go 1.26.5 toolchain | Build verified | Source-built compiler supports strict `openharmony/arm64` |
@@ -59,18 +69,18 @@ Only the narrowly qualified Go runtime rows below are device verified.
 | Go runtime stress on target | Blocked | Stress marker occurs after VPN Running; authorization never reached extension `onCreate` |
 | Go TUN read and repeated lifecycle on target | Blocked | No TUN fd, packet marker, lifecycle marker, or resource samples |
 | Real Tailscale Go engine build | Build verified | Offline host tests and strict OHOS ARM64 shared-library build pass |
-| Stable C ABI 1.1 | Build verified | C/C++ smoke/lifecycle tests and exact export allowlist pass |
+| Stable C ABI 1.2 | Build verified | Role-aware create, engine-lock tests, native header/bridge tests, strict OHOS build, and 19-symbol export inspection pass |
 | C++/Node-API production bridge | Build verified | Async generation-checked engine, LocalAPI, notification, platform, TUN, and network calls compile |
 | Real `tsd.System` and `ipnlocal.LocalBackend` | Build verified | Real-backend host lifecycle tests pass |
 | Userspace WireGuard engine and magicsock | Build verified | Constructed by the real backend; no target network session |
 | Client netstack | Build verified | Local/subnet processing and router advertisement disabled |
 | Real Tailscale engine startup on API 21 | Blocked | Target run used GoProbe; production engine never ran |
 | Typed LocalAPI transport/client | Build verified | Bounded C ABI, Go handler tests, and ArkTS client sources compile |
-| LocalAPI write authorization | Build verified | Mutations require complete callbacks and `platformReady` |
+| LocalAPI write authorization | Implemented | Mutations require role-appropriate callbacks and `platformReady`; authentication uses secure state, VPN requires full callbacks |
 | Notification stream | Build verified | Generation-scoped bounded queue; auth/error edges preserved in Go tests |
 | Production application state store | Build verified | Structured auth, tailnet, peer, health, and Exit Node snapshots compile |
-| Interactive browser login controller | Build verified | URL validation, cross-process foreground opening, cancellation, and recovery paths compile |
-| Authentication on target | Blocked | No production extension/backend/control session reached |
+| Interactive browser login controller | Implemented | Normal login and VPN-role reauthentication both settle with `WantRunning=false`; a new explicit Connect is required |
+| Authentication on target | Blocked | No production authentication-role backend/control session ran; this gate no longer depends structurally on extension authorization |
 | Profile recovery/switch/logout | Build verified | Typed LocalAPI orchestration exists; target behavior blocked |
 | HUKS AES-256-GCM state store | Build verified | Versioned AEAD envelopes and atomic private-file writes compile |
 | HUKS missing/corrupt-state fail-closed policy | Build verified | Typed errors and no silent identity replacement in implementation/tests |
@@ -98,7 +108,7 @@ Only the narrowly qualified Go runtime rows below are device verified.
 | MagicDNS engine integration | Build verified | Tailscale DNS manager/callback path exists; target resolution blocked |
 | MagicDNS target resolution | Blocked | No authenticated tailnet or active VPN/DNS configuration |
 | Exit Node candidate discovery | Build verified | Typed status parsing and candidate validation compile |
-| Exit Node selection/preferences | Build verified | Stable-node preference update, disable, and LAN access controls exist |
+| Exit Node selection/preferences | Implemented | Stable-node and LAN-access preference can be saved while `SignedIn`/disconnected; it is not active-route evidence |
 | Exit Node activation policy | Build verified | Requires VPN/default route/protection/peer/data-plane/settled evidence |
 | Exit Node public egress | Blocked | No target VPN/peer path; external egress must be verified separately |
 | Advertise this device as Exit Node | Stubbed | Client netstack/router mode disabled |
@@ -132,9 +142,13 @@ Only the narrowly qualified Go runtime rows below are device verified.
 
 ### P3 — identity and authentication
 
-- HUKS state, typed LocalAPI/login, cross-process production runtime, and
-  profile/logout flows are **Build verified**.
-- Target HUKS persistence and control-plane authentication are **Blocked**.
+- The established HUKS, typed LocalAPI/login, and profile/logout baseline is
+  **Build verified**.
+- The UI-process authentication role, `WantRunning=false` `SignedIn` state,
+  disconnected Exit Node preference, and strict engine-owner handoff are
+  **Implemented** and await the complete gate rerun.
+- Target HUKS persistence and control-plane authentication are **Blocked**,
+  but they can now be validated before system VPN authorization.
 
 ### P4 — Harmony TUN and VPN policy
 
@@ -160,15 +174,24 @@ Only the narrowly qualified Go runtime rows below are device verified.
 The next meaningful evidence must come from a supported target image or real
 device that:
 
-1. presents and records the third-party VPN authorization decision;
-2. invokes the extension `onCreate`;
-3. creates and transfers a real TUN descriptor;
-4. exercises the production `Tailscale` engine mode, not only GoProbe;
-5. verifies the CommonEvent command/state/auth bridge across the UI and
-   extension processes;
-6. verifies HUKS, protected sockets, login, peer traffic, DNS, and network
-   changes; and
-7. proves fail-closed IPv6/route-change behavior and Exit Node egress.
+1. launches production `Tailscale` mode without requesting VPN permission;
+2. completes browser login in the UI authentication role with
+   `WantRunning=false`, recovers the same HUKS identity after relaunch, and
+   saves an Exit Node preference while disconnected;
+3. proves the authentication role emitted no TUN, route, DNS, or protect
+   callback;
+4. proves **Connect** destroyed the UI coordinator and released the exclusive
+   lock before requesting VPN authorization;
+5. records VPN approval, denial, and the two-minute timeout; timeout recovery
+   must require successful `StopExtension` cleanup or clean
+   `HostStopping`/`Stopped`;
+6. recovers the same identity in the extension, creates/transfers a real TUN,
+   and verifies the CommonEvent bridge;
+7. proves extension reauthentication stays at `WantRunning=false` pending a
+   new **Connect**, and clean system `HostStopping` automatically restores the
+   authentication owner;
+8. verifies protected sockets, peer traffic, DNS, and network changes; and
+9. proves fail-closed IPv6/route-change behavior and Exit Node egress.
 
 Until those gates pass, UI state, compiler success, or a saved backend
 preference must not be reported as an end-to-end connection.

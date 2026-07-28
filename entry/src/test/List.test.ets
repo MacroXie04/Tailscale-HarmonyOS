@@ -1,4 +1,6 @@
 import applicationStateTest from './ApplicationState.test';
+import authOnlyVpnConnectionProviderTest
+  from './AuthOnlyVpnConnectionProvider.test';
 import structuredErrorTest from './StructuredError.test';
 import controllerTest from './VpnController.test';
 import exitNodePolicyTest from './ExitNodePolicy.test';
@@ -15,6 +17,7 @@ import utilityTest from './VpnUtility.test';
 
 export default function testsuite(): void {
   applicationStateTest();
+  authOnlyVpnConnectionProviderTest();
   exitNodePolicyTest();
   harmonyNetworkMonitorTest();
   localApiClientTest();

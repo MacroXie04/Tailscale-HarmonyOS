@@ -46,9 +46,11 @@ type platformCallbacks struct {
 	// live in the C-owned prefix copied by clonePlatformCallbacks.
 	testLogSink          func(int32, string)
 	testStateSink        func([]byte)
+	testProtectSink      func(int) error
 	testReconfigureSink  func([]byte, []byte) error
 	testSecureSetSink    func(string, []byte) int32
 	testSecureDeleteSink func(string) int32
+	testHaveSecureStore  bool
 }
 
 func clonePlatformCallbacks(callbacks *C.ts_platform_callbacks) (*platformCallbacks, int32) {
@@ -84,7 +86,14 @@ func (callbacks *platformCallbacks) havePlatformServices() bool {
 	pointer := callbacks.cPointer()
 	return C.ts_harmony_callbacks_have_protect(pointer) != 0 &&
 		C.ts_harmony_callbacks_have_reconfigure(pointer) != 0 &&
-		C.ts_harmony_callbacks_have_secure_store(pointer) != 0
+		callbacks.haveSecureStore()
+}
+
+func (callbacks *platformCallbacks) haveSecureStore() bool {
+	if callbacks != nil && callbacks.testHaveSecureStore {
+		return true
+	}
+	return C.ts_harmony_callbacks_have_secure_store(callbacks.cPointer()) != 0
 }
 
 func (callbacks *platformCallbacks) haveStateChanged() bool {
@@ -153,6 +162,9 @@ func redactLogMessage(message string) string {
 }
 
 func (callbacks *platformCallbacks) protectSocket(fd int) error {
+	if callbacks != nil && callbacks.testProtectSink != nil {
+		return callbacks.testProtectSink(fd)
+	}
 	result := int32(C.ts_harmony_protect_socket(callbacks.cPointer(), C.int(fd)))
 	if result == int32(C.TS_RESULT_OK) {
 		return nil
