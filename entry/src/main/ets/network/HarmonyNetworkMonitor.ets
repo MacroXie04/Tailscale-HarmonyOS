@@ -249,28 +249,135 @@ export class NetworkSnapshotFactory {
   }
 }
 
+export interface PhysicalNetworkEventSource {
+  onAvailable(handler: (handle: connection.NetHandle) => void): void;
+  onCapabilities(
+    handler: (info: connection.NetCapabilityInfo) => void
+  ): void;
+  onProperties(
+    handler: (info: connection.NetConnectionPropertyInfo) => void
+  ): void;
+  onLost(handler: (handle: connection.NetHandle) => void): void;
+  onUnavailable(handler: () => void): void;
+  register(): Promise<void>;
+  unregister(): Promise<void>;
+}
+
+export interface PhysicalNetworkPlatform {
+  createEventSource(): PhysicalNetworkEventSource;
+  getDefaultNet(): Promise<connection.NetHandle>;
+  getAllNets(): Promise<Array<connection.NetHandle>>;
+  getNetCapabilities(
+    handle: connection.NetHandle
+  ): Promise<connection.NetCapabilities>;
+  getConnectionProperties(
+    handle: connection.NetHandle
+  ): Promise<connection.ConnectionProperties>;
+}
+
+class HarmonyPhysicalNetworkEventSource
+implements PhysicalNetworkEventSource {
+  private readonly monitor: connection.NetConnection =
+    connection.createNetConnection();
+
+  onAvailable(handler: (handle: connection.NetHandle) => void): void {
+    this.monitor.on('netAvailable', handler);
+  }
+
+  onCapabilities(
+    handler: (info: connection.NetCapabilityInfo) => void
+  ): void {
+    this.monitor.on('netCapabilitiesChange', handler);
+  }
+
+  onProperties(
+    handler: (info: connection.NetConnectionPropertyInfo) => void
+  ): void {
+    this.monitor.on('netConnectionPropertiesChange', handler);
+  }
+
+  onLost(handler: (handle: connection.NetHandle) => void): void {
+    this.monitor.on('netLost', handler);
+  }
+
+  onUnavailable(handler: () => void): void {
+    this.monitor.on('netUnavailable', handler);
+  }
+
+  register(): Promise<void> {
+    return new Promise<void>(
+      (resolve: () => void, reject: (reason?: Error) => void): void => {
+        this.monitor.register((error: BusinessError): void => {
+          if (error !== undefined && error.code !== 0) {
+            reject(new Error('network monitor registration failed'));
+            return;
+          }
+          resolve();
+        });
+      });
+  }
+
+  unregister(): Promise<void> {
+    return new Promise<void>(
+      (resolve: () => void, reject: (reason?: Error) => void): void => {
+        this.monitor.unregister((error: BusinessError): void => {
+          if (error !== undefined && error.code !== 0) {
+            reject(new Error('network monitor unregistration failed'));
+            return;
+          }
+          resolve();
+        });
+      });
+  }
+}
+
+class HarmonyPhysicalNetworkPlatform
+implements PhysicalNetworkPlatform {
+  createEventSource(): PhysicalNetworkEventSource {
+    return new HarmonyPhysicalNetworkEventSource();
+  }
+
+  getDefaultNet(): Promise<connection.NetHandle> {
+    return connection.getDefaultNet();
+  }
+
+  getAllNets(): Promise<Array<connection.NetHandle>> {
+    return connection.getAllNets();
+  }
+
+  getNetCapabilities(
+    handle: connection.NetHandle
+  ): Promise<connection.NetCapabilities> {
+    return connection.getNetCapabilities(handle);
+  }
+
+  getConnectionProperties(
+    handle: connection.NetHandle
+  ): Promise<connection.ConnectionProperties> {
+    return connection.getConnectionProperties(handle);
+  }
+}
+
 export class HarmonyNetworkMonitor {
   private readonly sink: NetworkChangeSink;
+  private readonly platform: PhysicalNetworkPlatform;
   private readonly coalescer: NetworkSnapshotCoalescer =
     new NetworkSnapshotCoalescer();
-  private netConnection?: connection.NetConnection;
+  private eventSource?: PhysicalNetworkEventSource;
   private generation: number = 0;
   private refreshSerial: number = 0;
   private selectedNetId: number = 0;
   private registered: boolean = false;
 
   private readonly availableHandler = (handle: connection.NetHandle): void => {
-    if (this.selectedNetId === 0 || handle.netId === this.selectedNetId) {
-      this.refresh(handle);
-    }
+    this.rediscover();
   };
 
   private readonly capabilitiesHandler =
     (info: connection.NetCapabilityInfo): void => {
       if (info.netHandle.netId === this.selectedNetId ||
-        (this.selectedNetId === 0 &&
-          NetworkSnapshotFactory.isPhysicalInternetNetwork(info.netCap))) {
-        this.refresh(info.netHandle);
+        NetworkSnapshotFactory.isPhysicalInternetNetwork(info.netCap)) {
+        this.rediscover();
       }
     };
 
@@ -286,7 +393,6 @@ export class HarmonyNetworkMonitor {
       return;
     }
     this.selectedNetId = 0;
-    this.refreshSerial += 1;
     this.discoverPhysicalNetwork(this.generation);
   };
 
@@ -296,8 +402,13 @@ export class HarmonyNetworkMonitor {
     this.emit(NetworkSnapshot.offline());
   };
 
-  constructor(sink: NetworkChangeSink) {
+  constructor(
+    sink: NetworkChangeSink,
+    platform: PhysicalNetworkPlatform =
+      new HarmonyPhysicalNetworkPlatform()
+  ) {
     this.sink = sink;
+    this.platform = platform;
   }
 
   async start(): Promise<void> {
@@ -307,18 +418,19 @@ export class HarmonyNetworkMonitor {
     this.generation += 1;
     const generation: number = this.generation;
     this.coalescer.reset();
-    const monitor: connection.NetConnection = connection.createNetConnection();
-    monitor.on('netAvailable', this.availableHandler);
-    monitor.on('netCapabilitiesChange', this.capabilitiesHandler);
-    monitor.on('netConnectionPropertiesChange', this.propertiesHandler);
-    monitor.on('netLost', this.lostHandler);
-    monitor.on('netUnavailable', this.unavailableHandler);
-    await HarmonyNetworkMonitor.register(monitor);
+    const monitor: PhysicalNetworkEventSource =
+      this.platform.createEventSource();
+    monitor.onAvailable(this.availableHandler);
+    monitor.onCapabilities(this.capabilitiesHandler);
+    monitor.onProperties(this.propertiesHandler);
+    monitor.onLost(this.lostHandler);
+    monitor.onUnavailable(this.unavailableHandler);
+    await monitor.register();
     if (generation !== this.generation) {
-      await HarmonyNetworkMonitor.unregister(monitor);
+      await monitor.unregister();
       return;
     }
-    this.netConnection = monitor;
+    this.eventSource = monitor;
     this.registered = true;
     await this.discoverPhysicalNetwork(generation);
   }
@@ -327,12 +439,12 @@ export class HarmonyNetworkMonitor {
     this.generation += 1;
     this.refreshSerial += 1;
     this.selectedNetId = 0;
-    const monitor: connection.NetConnection | undefined = this.netConnection;
-    this.netConnection = undefined;
+    const monitor: PhysicalNetworkEventSource | undefined = this.eventSource;
+    this.eventSource = undefined;
     const wasRegistered: boolean = this.registered;
     this.registered = false;
     if (monitor !== undefined && wasRegistered) {
-      await HarmonyNetworkMonitor.unregister(monitor);
+      await monitor.unregister();
     }
   }
 
@@ -344,26 +456,38 @@ export class HarmonyNetworkMonitor {
     if (generation !== this.generation) {
       return;
     }
+    this.refreshSerial += 1;
+    const serial: number = this.refreshSerial;
     try {
-      const defaultHandle: connection.NetHandle = await connection.getDefaultNet();
+      const defaultHandle: connection.NetHandle =
+        await this.platform.getDefaultNet();
       if (defaultHandle.netId !== 0 &&
-        await this.refreshCandidate(defaultHandle, generation)) {
+        await this.refreshCandidate(
+          defaultHandle,
+          generation,
+          serial)) {
         return;
       }
-      const handles: Array<connection.NetHandle> = await connection.getAllNets();
+      const handles: Array<connection.NetHandle> =
+        await this.platform.getAllNets();
       handles.sort((left: connection.NetHandle, right: connection.NetHandle): number => {
         return left.netId - right.netId;
       });
       for (let index: number = 0; index < handles.length; index += 1) {
-        if (await this.refreshCandidate(handles[index], generation)) {
+        if (await this.refreshCandidate(
+          handles[index],
+          generation,
+          serial)) {
           return;
         }
       }
-      if (generation === this.generation) {
+      if (generation === this.generation &&
+        serial === this.refreshSerial) {
         this.emit(NetworkSnapshot.offline());
       }
     } catch (error) {
-      if (generation === this.generation) {
+      if (generation === this.generation &&
+        serial === this.refreshSerial) {
         this.emit(NetworkSnapshot.offline());
       }
     }
@@ -374,23 +498,33 @@ export class HarmonyNetworkMonitor {
     this.refreshCandidate(handle, generation);
   }
 
+  private rediscover(): void {
+    this.discoverPhysicalNetwork(this.generation);
+  }
+
   private async refreshCandidate(
     handle: connection.NetHandle,
-    generation: number
+    generation: number,
+    discoverySerial?: number
   ): Promise<boolean> {
-    if (generation !== this.generation || handle.netId === 0) {
+    const serial: number =
+      discoverySerial ?? this.refreshSerial + 1;
+    if (discoverySerial === undefined) {
+      this.refreshSerial = serial;
+    }
+    if (generation !== this.generation ||
+      serial !== this.refreshSerial ||
+      handle.netId === 0) {
       return false;
     }
-    this.refreshSerial += 1;
-    const serial: number = this.refreshSerial;
     try {
       const capabilities: connection.NetCapabilities =
-        await connection.getNetCapabilities(handle);
+        await this.platform.getNetCapabilities(handle);
       if (!NetworkSnapshotFactory.isPhysicalInternetNetwork(capabilities)) {
         return false;
       }
       const properties: connection.ConnectionProperties =
-        await connection.getConnectionProperties(handle);
+        await this.platform.getConnectionProperties(handle);
       if (generation !== this.generation || serial !== this.refreshSerial) {
         return false;
       }
@@ -414,29 +548,4 @@ export class HarmonyNetworkMonitor {
     }
   }
 
-  private static register(monitor: connection.NetConnection): Promise<void> {
-    return new Promise<void>(
-      (resolve: () => void, reject: (reason?: Error) => void): void => {
-        monitor.register((error: BusinessError): void => {
-          if (error !== undefined && error.code !== 0) {
-            reject(new Error('network monitor registration failed'));
-            return;
-          }
-          resolve();
-        });
-      });
-  }
-
-  private static unregister(monitor: connection.NetConnection): Promise<void> {
-    return new Promise<void>(
-      (resolve: () => void, reject: (reason?: Error) => void): void => {
-        monitor.unregister((error: BusinessError): void => {
-          if (error !== undefined && error.code !== 0) {
-            reject(new Error('network monitor unregistration failed'));
-            return;
-          }
-          resolve();
-        });
-      });
-  }
 }
