@@ -62,6 +62,7 @@ ts_platform_callbacks NormalizeCallbacks(const ts_platform_callbacks *callbacks)
     TS_COPY_CALLBACK_FIELD(secure_store_get);
     TS_COPY_CALLBACK_FIELD(secure_store_free);
     TS_COPY_CALLBACK_FIELD(state_changed);
+    TS_COPY_CALLBACK_FIELD(secure_store_delete);
 
 #undef TS_COPY_CALLBACK_FIELD
     return normalized;
@@ -123,6 +124,16 @@ const char *ts_result_string(ts_result result)
             return "out of memory";
         case TS_RESULT_ABI_MISMATCH:
             return "ABI mismatch";
+        case TS_RESULT_LIMIT_EXCEEDED:
+            return "limit exceeded";
+        case TS_RESULT_TIMEOUT:
+            return "timeout";
+        case TS_RESULT_CANCELLED:
+            return "cancelled";
+        case TS_RESULT_PLATFORM_NOT_READY:
+            return "platform not ready";
+        case TS_RESULT_SECURE_STORE_ERROR:
+            return "secure store error";
         default:
             return "unknown result";
     }
@@ -189,6 +200,14 @@ ts_result ts_engine_start(ts_engine *engine)
     }
 }
 
+ts_result ts_engine_set_platform_ready(ts_engine *engine, int32_t ready)
+{
+    if (engine == nullptr || (ready != 0 && ready != 1)) {
+        return TS_RESULT_INVALID_ARGUMENT;
+    }
+    return TS_RESULT_NOT_SUPPORTED;
+}
+
 ts_result ts_engine_set_tun_fd(ts_engine *engine, int tun_fd)
 {
     if (engine == nullptr || tun_fd < 0) {
@@ -212,6 +231,44 @@ ts_result ts_engine_set_tun_fd(ts_engine *engine, int tun_fd)
     } catch (...) {
         return TS_RESULT_SYSTEM_ERROR;
     }
+}
+
+ts_result ts_engine_attach_tun(ts_engine *engine, int tun_fd, uint32_t mtu)
+{
+    if (engine == nullptr || tun_fd < 0 || mtu < 576U || mtu > 65535U) {
+        return TS_RESULT_INVALID_ARGUMENT;
+    }
+    return ts_engine_set_tun_fd(engine, tun_fd);
+}
+
+ts_result ts_engine_detach_tun(ts_engine *engine)
+{
+    if (engine == nullptr) {
+        return TS_RESULT_INVALID_ARGUMENT;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(engine->mutex);
+        CloseDescriptor(&engine->tun_fd);
+        return TS_RESULT_OK;
+    } catch (...) {
+        return TS_RESULT_SYSTEM_ERROR;
+    }
+}
+
+ts_result ts_engine_watch_notifications(ts_engine *engine, int32_t enabled)
+{
+    if (engine == nullptr || (enabled != 0 && enabled != 1)) {
+        return TS_RESULT_INVALID_ARGUMENT;
+    }
+    return TS_RESULT_NOT_SUPPORTED;
+}
+
+ts_result ts_engine_network_changed(ts_engine *engine)
+{
+    if (engine == nullptr) {
+        return TS_RESULT_INVALID_ARGUMENT;
+    }
+    return TS_RESULT_NOT_SUPPORTED;
 }
 
 ts_result ts_engine_localapi(
@@ -261,6 +318,73 @@ ts_result ts_engine_localapi(
         *response_length = sizeof(kUnsupportedResponse) - 1U;
         *status_code = 501;
         return TS_RESULT_OK;
+    } catch (...) {
+        return TS_RESULT_SYSTEM_ERROR;
+    }
+}
+
+ts_result ts_engine_localapi_v1(
+    ts_engine *engine,
+    const ts_localapi_request *request,
+    ts_localapi_response *response)
+{
+    if (engine == nullptr || request == nullptr || response == nullptr) {
+        return TS_RESULT_INVALID_ARGUMENT;
+    }
+    if (request->struct_size < TS_LOCALAPI_REQUEST_V1_SIZE ||
+        response->struct_size < TS_LOCALAPI_RESPONSE_V1_SIZE ||
+        AbiMajor(request->abi_version) != TS_HARMONY_ABI_VERSION_MAJOR ||
+        AbiMajor(response->abi_version) != TS_HARMONY_ABI_VERSION_MAJOR) {
+        return TS_RESULT_ABI_MISMATCH;
+    }
+
+    response->status_code = 0;
+    response->response_body = nullptr;
+    response->response_body_length = 0;
+    response->content_type[0] = '\0';
+
+    if (request->method == nullptr || request->path == nullptr ||
+        request->method_length == 0 ||
+        request->method_length > TS_LOCALAPI_MAX_METHOD_LENGTH ||
+        request->path_length == 0 ||
+        request->path_length > TS_LOCALAPI_MAX_PATH_LENGTH ||
+        request->body_length > TS_LOCALAPI_MAX_BODY_LENGTH ||
+        (request->body_length != 0 && request->body == nullptr) ||
+        request->timeout_ms < TS_LOCALAPI_MIN_TIMEOUT_MS ||
+        request->timeout_ms > TS_LOCALAPI_MAX_TIMEOUT_MS ||
+        std::memchr(request->method, '\0', request->method_length) != nullptr ||
+        std::memchr(request->path, '\0', request->path_length) != nullptr) {
+        return TS_RESULT_INVALID_ARGUMENT;
+    }
+
+    try {
+        const std::string method(request->method, request->method_length);
+        const std::string path(request->path, request->path_length);
+        int status_code = 0;
+        ts_result result = ts_engine_localapi(
+            engine,
+            method.c_str(),
+            path.c_str(),
+            request->body,
+            request->body_length,
+            &response->response_body,
+            &response->response_body_length,
+            &status_code);
+        if (result != TS_RESULT_OK) {
+            return result;
+        }
+        if (response->response_body_length > TS_LOCALAPI_MAX_RESPONSE_LENGTH) {
+            ts_buffer_free(response->response_body);
+            response->response_body = nullptr;
+            response->response_body_length = 0;
+            return TS_RESULT_LIMIT_EXCEEDED;
+        }
+        response->status_code = status_code;
+        constexpr char kContentType[] = "application/json";
+        std::memcpy(response->content_type, kContentType, sizeof(kContentType));
+        return TS_RESULT_OK;
+    } catch (const std::bad_alloc &) {
+        return TS_RESULT_OUT_OF_MEMORY;
     } catch (...) {
         return TS_RESULT_SYSTEM_ERROR;
     }

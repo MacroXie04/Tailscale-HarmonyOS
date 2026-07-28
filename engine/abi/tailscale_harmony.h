@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 #define TS_HARMONY_ABI_VERSION_MAJOR 1U
-#define TS_HARMONY_ABI_VERSION_MINOR 0U
+#define TS_HARMONY_ABI_VERSION_MINOR 1U
 #define TS_HARMONY_ABI_VERSION_PATCH 0U
 #define TS_HARMONY_ABI_VERSION_ENCODE(major, minor, patch) \
     ((((uint32_t)(major) & 0xFFU) << 24U) | (((uint32_t)(minor) & 0xFFFU) << 12U) | \
@@ -52,6 +52,11 @@ enum ts_result_code {
     TS_RESULT_SYSTEM_ERROR = 5,
     TS_RESULT_OUT_OF_MEMORY = 6,
     TS_RESULT_ABI_MISMATCH = 7,
+    TS_RESULT_LIMIT_EXCEEDED = 8,
+    TS_RESULT_TIMEOUT = 9,
+    TS_RESULT_CANCELLED = 10,
+    TS_RESULT_PLATFORM_NOT_READY = 11,
+    TS_RESULT_SECURE_STORE_ERROR = 12,
 };
 
 typedef int32_t ts_log_level;
@@ -87,6 +92,7 @@ typedef ts_result (*ts_secure_store_set_callback)(
 typedef ts_result (*ts_secure_store_get_callback)(
     void *context, const char *key, uint8_t **value, size_t *value_length);
 typedef void (*ts_secure_store_free_callback)(void *context, void *value, size_t value_length);
+typedef ts_result (*ts_secure_store_delete_callback)(void *context, const char *key);
 typedef void (*ts_state_changed_callback)(void *context, const uint8_t *json, size_t json_length);
 
 typedef struct ts_platform_callbacks {
@@ -102,10 +108,55 @@ typedef struct ts_platform_callbacks {
     ts_secure_store_get_callback secure_store_get;
     ts_secure_store_free_callback secure_store_free;
     ts_state_changed_callback state_changed;
+    /*
+     * Appended in ABI 1.1. A shorter struct remains prefix-compatible. A
+     * production Tailscale engine requires this callback before it may erase
+     * an authenticated profile deliberately.
+     */
+    ts_secure_store_delete_callback secure_store_delete;
 } ts_platform_callbacks;
 
 #define TS_PLATFORM_CALLBACKS_HEADER_SIZE ((uint32_t)offsetof(ts_platform_callbacks, context))
-#define TS_PLATFORM_CALLBACKS_V1_SIZE ((uint32_t)sizeof(ts_platform_callbacks))
+#define TS_PLATFORM_CALLBACKS_V1_SIZE                                                \
+    ((uint32_t)offsetof(ts_platform_callbacks, secure_store_delete))
+#define TS_PLATFORM_CALLBACKS_V1_1_SIZE ((uint32_t)sizeof(ts_platform_callbacks))
+
+#define TS_LOCALAPI_MAX_METHOD_LENGTH 16U
+#define TS_LOCALAPI_MAX_PATH_LENGTH 2048U
+#define TS_LOCALAPI_MAX_BODY_LENGTH (1024U * 1024U)
+#define TS_LOCALAPI_MAX_RESPONSE_LENGTH (4U * 1024U * 1024U)
+#define TS_LOCALAPI_MIN_TIMEOUT_MS 100U
+#define TS_LOCALAPI_MAX_TIMEOUT_MS 60000U
+#define TS_LOCALAPI_CONTENT_TYPE_CAPACITY 96U
+
+/*
+ * Versioned LocalAPI request/response values. Every pointer is borrowed for
+ * the duration of ts_engine_localapi_v1. response_body is engine-allocated and
+ * must be released exactly once with ts_buffer_free.
+ */
+typedef struct ts_localapi_request {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    const char *method;
+    size_t method_length;
+    const char *path;
+    size_t path_length;
+    const uint8_t *body;
+    size_t body_length;
+    uint32_t timeout_ms;
+} ts_localapi_request;
+
+typedef struct ts_localapi_response {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t status_code;
+    uint8_t *response_body;
+    size_t response_body_length;
+    char content_type[TS_LOCALAPI_CONTENT_TYPE_CAPACITY];
+} ts_localapi_response;
+
+#define TS_LOCALAPI_REQUEST_V1_SIZE ((uint32_t)sizeof(ts_localapi_request))
+#define TS_LOCALAPI_RESPONSE_V1_SIZE ((uint32_t)sizeof(ts_localapi_response))
 
 /* Returns the encoded ABI version implemented by the loaded library. */
 TS_HARMONY_API uint32_t ts_abi_version(void);
@@ -132,11 +183,36 @@ TS_HARMONY_API ts_result ts_engine_create(
 TS_HARMONY_API ts_result ts_engine_start(ts_engine *engine);
 
 /*
+ * Marks the HarmonyOS platform adapters ready or unavailable. Starting the Go
+ * runtime and constructing LocalBackend do not imply that VPN authorization,
+ * secure state, socket protection, or a TUN descriptor are ready. Network
+ * activity that requires protected outer sockets must fail closed until ready.
+ */
+TS_HARMONY_API ts_result ts_engine_set_platform_ready(ts_engine *engine, int32_t ready);
+
+/*
  * The engine duplicates tun_fd before returning. The caller retains ownership
  * of tun_fd. The engine must be running. Replacing or stopping the engine
  * closes only the engine duplicate.
  */
 TS_HARMONY_API ts_result ts_engine_set_tun_fd(ts_engine *engine, int tun_fd);
+
+/*
+ * Attaches or replaces the engine-owned duplicate of tun_fd. mtu must be in
+ * the range 576..65535. The caller retains tun_fd. On failure, the previous
+ * engine attachment is unchanged. Detach is synchronous and idempotent.
+ */
+TS_HARMONY_API ts_result ts_engine_attach_tun(ts_engine *engine, int tun_fd, uint32_t mtu);
+TS_HARMONY_API ts_result ts_engine_detach_tun(ts_engine *engine);
+
+/*
+ * Starts or stops generation-scoped ipn.Notify delivery through
+ * callbacks->state_changed. Disabling waits until the watcher is quiescent.
+ */
+TS_HARMONY_API ts_result ts_engine_watch_notifications(ts_engine *engine, int32_t enabled);
+
+/* Coalesces a platform network-change signal into Tailscale's netmon. */
+TS_HARMONY_API ts_result ts_engine_network_changed(ts_engine *engine);
 
 /*
  * Request inputs are borrowed for this call and are never retained. On
@@ -153,6 +229,11 @@ TS_HARMONY_API ts_result ts_engine_localapi(
     uint8_t **response,
     size_t *response_length,
     int *status_code);
+
+TS_HARMONY_API ts_result ts_engine_localapi_v1(
+    ts_engine *engine,
+    const ts_localapi_request *request,
+    ts_localapi_response *response);
 
 /*
  * Idempotent for a valid engine; it also closes the engine-owned TUN duplicate.

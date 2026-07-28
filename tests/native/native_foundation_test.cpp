@@ -491,6 +491,17 @@ ts_result TestSecureStoreGet(void *, const char *, uint8_t **value, size_t *valu
 void TestEngineAbiStubLifecycleAndOwnership()
 {
     RequireEqual(ts_abi_version(), TS_HARMONY_ABI_VERSION_CURRENT, "ABI version");
+    RequireEqual(
+        TS_HARMONY_ABI_VERSION_CURRENT, uint32_t{0x01001000U},
+        "ABI 1.1 encoding");
+    RequireEqual(
+        static_cast<size_t>(TS_PLATFORM_CALLBACKS_V1_SIZE),
+        offsetof(ts_platform_callbacks, secure_store_delete),
+        "ABI 1.0 callback prefix size");
+    RequireEqual(
+        static_cast<size_t>(TS_PLATFORM_CALLBACKS_V1_1_SIZE),
+        sizeof(ts_platform_callbacks),
+        "ABI 1.1 callback size");
     Require(std::string(ts_engine_mode()) == "Stub", "stub must identify itself explicitly");
     Require(std::string(ts_engine_build_version()).find("stub") != std::string::npos,
             "stub build version must be explicit");
@@ -537,6 +548,15 @@ void TestEngineAbiStubLifecycleAndOwnership()
     RequireEqual(ts_engine_start(engine), TS_RESULT_OK, "engine start");
     RequireEqual(
         ts_engine_start(engine), TS_RESULT_ALREADY_RUNNING, "engine start must reject a second start");
+    RequireEqual(
+        ts_engine_set_platform_ready(engine, 1), TS_RESULT_NOT_SUPPORTED,
+        "stub must reject platform readiness explicitly");
+    RequireEqual(
+        ts_engine_watch_notifications(engine, 1), TS_RESULT_NOT_SUPPORTED,
+        "stub must reject notification watching explicitly");
+    RequireEqual(
+        ts_engine_network_changed(engine), TS_RESULT_NOT_SUPPORTED,
+        "stub must reject network changes explicitly");
 
     uint8_t *response = nullptr;
     size_t response_length = 0;
@@ -554,13 +574,58 @@ void TestEngineAbiStubLifecycleAndOwnership()
     ts_buffer_free(response);
     response = nullptr;
 
+    ts_localapi_request request{};
+    request.struct_size = sizeof(request);
+    request.abi_version = TS_HARMONY_ABI_VERSION_CURRENT;
+    request.method = "GET";
+    request.method_length = 3;
+    request.path = "/localapi/v0/status";
+    request.path_length = std::strlen(request.path);
+    request.timeout_ms = 1000;
+    ts_localapi_response structured_response{};
+    structured_response.struct_size = sizeof(structured_response);
+    structured_response.abi_version = TS_HARMONY_ABI_VERSION_CURRENT;
+    RequireEqual(
+        ts_engine_localapi_v1(engine, &request, &structured_response),
+        TS_RESULT_OK,
+        "versioned stub LocalAPI call");
+    RequireEqual(structured_response.status_code, 501, "versioned stub LocalAPI status");
+    Require(
+        std::string(structured_response.content_type) == "application/json",
+        "versioned LocalAPI content type");
+    Require(
+        structured_response.response_body != nullptr &&
+            structured_response.response_body_length != 0,
+        "versioned LocalAPI must return an owned body");
+    ts_buffer_free(structured_response.response_body);
+    structured_response.response_body = nullptr;
+
+    request.timeout_ms = TS_LOCALAPI_MIN_TIMEOUT_MS - 1U;
+    RequireEqual(
+        ts_engine_localapi_v1(engine, &request, &structured_response),
+        TS_RESULT_INVALID_ARGUMENT,
+        "versioned LocalAPI must reject an invalid timeout");
+    request.timeout_ms = 1000;
+
     const size_t baseline = CountOpenDescriptors();
     SocketPair sockets = CreateSocketPair();
-    RequireEqual(ts_engine_set_tun_fd(engine, sockets.reader.Get()), TS_RESULT_OK, "set TUN fd");
+    RequireEqual(
+        ts_engine_attach_tun(engine, sockets.reader.Get(), 1280U),
+        TS_RESULT_OK,
+        "attach TUN fd");
     sockets.reader.Reset();
     RequireEqual(
         CountOpenDescriptors(), baseline + 2,
         "engine duplicate must survive caller descriptor close without leaking extras");
+    RequireEqual(ts_engine_detach_tun(engine), TS_RESULT_OK, "first TUN detach");
+    RequireEqual(ts_engine_detach_tun(engine), TS_RESULT_OK, "second TUN detach");
+    RequireEqual(
+        CountOpenDescriptors(), baseline + 1,
+        "TUN detach must close only the engine duplicate");
+    RequireEqual(
+        ts_engine_set_tun_fd(engine, sockets.writer.Get()),
+        TS_RESULT_OK,
+        "legacy set TUN fd compatibility");
 
     RequireEqual(ts_engine_stop(engine), TS_RESULT_OK, "first engine stop");
     RequireEqual(ts_engine_stop(engine), TS_RESULT_OK, "second engine stop");
