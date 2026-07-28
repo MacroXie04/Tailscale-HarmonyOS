@@ -1,5 +1,6 @@
 import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
+import { ProductionRuntime } from '../app/ProductionRuntime';
 import {
   P2_DEFAULT_LIFECYCLE_CYCLES,
   P2_HARNESS_CYCLES_KEY,
@@ -9,6 +10,7 @@ import { Logger } from '../utils/Logger';
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    ProductionRuntime.attachUiContext(this.context);
     this.configureP2DeviceHarness(want);
     try {
       this.context.getApplicationContext().setColorMode(
@@ -26,6 +28,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    ProductionRuntime.detachUiContext(this.context);
     Logger.info('EntryAbility onDestroy');
   }
 
@@ -44,10 +47,12 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    ProductionRuntime.setForeground(true);
     Logger.info('EntryAbility foreground');
   }
 
   onBackground(): void {
+    ProductionRuntime.setForeground(false);
     Logger.info('EntryAbility background');
   }
 

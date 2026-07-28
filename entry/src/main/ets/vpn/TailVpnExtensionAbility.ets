@@ -1,6 +1,10 @@
 import { Want } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { vpnExtension, VpnExtensionAbility } from '@kit.NetworkKit';
+import { ProductionRuntime } from '../app/ProductionRuntime';
+import {
+  ProductionCoordinatorResult
+} from '../integration/TailscaleApplicationCoordinator';
 import {
   GoProbeStats,
   GoRuntimeInfo,
@@ -24,9 +28,76 @@ export default class TailVpnExtensionAbility extends VpnExtensionAbility impleme
   private stopRequested: boolean = false;
   private readerMode: NativeReaderMode = 'CppReader';
   private healthTimerId: number = -1;
+  private productionMode: boolean = false;
+  private modeRejected: boolean = false;
+  private productionStartup:
+    Promise<ProductionCoordinatorResult> | undefined = undefined;
 
   onCreate(want: Want): void {
     Logger.info('VpnExtensionAbility onCreate');
+    this.modeRejected = false;
+    this.productionMode = false;
+    try {
+      const runtime: GoRuntimeInfo =
+        NativeTunBridge.getGoRuntimeInfo();
+      const productionRequested: boolean =
+        want.parameters !== undefined &&
+        want.parameters['productionClient'] === true;
+      const diagnosticRequested: boolean =
+        want.parameters !== undefined &&
+        want.parameters['p2Diagnostic'] === true;
+      if (runtime.mode === 'Tailscale') {
+        if (!productionRequested || diagnosticRequested) {
+          this.modeRejected = true;
+          Logger.error(
+            'Rejected production VPN startup without the production Want gate');
+          return;
+        }
+        this.productionMode = true;
+        this.productionStartup =
+          ProductionRuntime.extensionCreated(this.context);
+        this.productionStartup.then(
+          (result: ProductionCoordinatorResult): void => {
+            if (result.accepted) {
+              return;
+            }
+            Logger.error(
+              'Production VPN initialization was rejected: ' +
+              result.code);
+            ProductionRuntime.extensionDestroyed().catch(
+              (error: Error): void => {
+                Logger.error(
+                  'Rejected production initialization cleanup failed: ' +
+                  ErrorNormalizer.fromError(
+                    error,
+                    'Clean up Tailscale engine').message);
+              });
+          },
+          (error: Error): void => {
+            Logger.error(
+              'Production VPN initialization failed: ' +
+              ErrorNormalizer.fromError(
+                error,
+                'Initialize Tailscale engine').message);
+          });
+        return;
+      }
+      if (!diagnosticRequested || productionRequested) {
+        this.modeRejected = true;
+        Logger.error(
+          'Rejected diagnostic VPN startup without the diagnostic Want gate');
+        return;
+      }
+    } catch (error) {
+      this.modeRejected = true;
+      const runtimeError: Error = error as Error;
+      Logger.error(
+        'Unable to detect native engine mode: ' +
+        ErrorNormalizer.fromError(
+          runtimeError,
+          'Detect native engine mode').message);
+      return;
+    }
     this.stopRequested = false;
     this.cleanupPromise = undefined;
     VpnRuntime.registerStopDelegate(this);
@@ -46,6 +117,20 @@ export default class TailVpnExtensionAbility extends VpnExtensionAbility impleme
 
   onDestroy(): void {
     Logger.info('VpnExtensionAbility onDestroy');
+    if (this.modeRejected) {
+      return;
+    }
+    if (this.productionMode) {
+      ProductionRuntime.extensionDestroyed().catch(
+        (error: Error): void => {
+          Logger.error(
+            'Production VPN cleanup failed: ' +
+            ErrorNormalizer.fromError(
+              error,
+              'Stop Tailscale engine').message);
+        });
+      return;
+    }
     this.stopTunnel().then(() => {
       VpnRuntime.unregisterStopDelegate(this);
       if (VpnRuntime.snapshot().state === VpnState.Stopping) {
@@ -58,6 +143,14 @@ export default class TailVpnExtensionAbility extends VpnExtensionAbility impleme
   }
 
   async stopTunnel(): Promise<void> {
+    if (this.productionMode) {
+      const result: ProductionCoordinatorResult =
+        await ProductionRuntime.extensionDestroyed();
+      if (!result.accepted) {
+        throw new Error(result.detail);
+      }
+      return;
+    }
     this.stopRequested = true;
     this.startupGeneration += 1;
     if (this.cleanupPromise !== undefined) {

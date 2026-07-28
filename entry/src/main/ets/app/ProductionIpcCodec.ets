@@ -70,6 +70,7 @@ export enum ProductionIpcCommandAction {
   ReopenAuthenticationUrl = 'ReopenAuthenticationUrl',
   CancelInteractiveLogin = 'CancelInteractiveLogin',
   DisconnectTailnet = 'DisconnectTailnet',
+  ConnectTailnet = 'ConnectTailnet',
   Logout = 'Logout',
   ListProfiles = 'ListProfiles',
   SwitchProfile = 'SwitchProfile',
@@ -1198,10 +1199,9 @@ export class ProductionIpcCodec {
       health: {
         state: snapshot.health.state,
         warnings:
-          ProductionIpcCodec.stringArray(
+          ProductionIpcCodec.safeDetailArray(
             snapshot.health.warnings,
-            limits.warningCount,
-            MAX_DETAIL_LENGTH),
+            limits.warningCount),
         detail: ProductionIpcCodec.safeDetail(snapshot.health.detail),
         error: ProductionIpcCodec.errorToWire(snapshot.health.error)
       },
@@ -1633,6 +1633,18 @@ export class ProductionIpcCodec {
         '[REDACTED_KEY]');
   }
 
+  private static safeDetailArray(
+    values: string[],
+    limit: number
+  ): string[] {
+    const result: string[] = [];
+    const count: number = Math.min(values.length, Math.max(0, limit));
+    for (let index: number = 0; index < count; index += 1) {
+      result.push(ProductionIpcCodec.safeDetail(values[index]));
+    }
+    return result;
+  }
+
   private static text(value: string, maximumLength: number): string {
     if (typeof value !== 'string') {
       throw new Error('Cross-process text field is invalid');
@@ -1706,6 +1718,8 @@ export class ProductionIpcCodec {
         return ProductionIpcCommandAction.CancelInteractiveLogin;
       case ProductionIpcCommandAction.DisconnectTailnet:
         return ProductionIpcCommandAction.DisconnectTailnet;
+      case ProductionIpcCommandAction.ConnectTailnet:
+        return ProductionIpcCommandAction.ConnectTailnet;
       case ProductionIpcCommandAction.Logout:
         return ProductionIpcCommandAction.Logout;
       case ProductionIpcCommandAction.ListProfiles:
@@ -1809,6 +1823,8 @@ export class ProductionIpcCodec {
         return ProductionCoordinatorResultCode.StatusRefreshFailed;
       case ProductionCoordinatorResultCode.DisconnectFailed:
         return ProductionCoordinatorResultCode.DisconnectFailed;
+      case ProductionCoordinatorResultCode.ConnectFailed:
+        return ProductionCoordinatorResultCode.ConnectFailed;
       case ProductionCoordinatorResultCode.CleanupFailed:
         return ProductionCoordinatorResultCode.CleanupFailed;
       default:

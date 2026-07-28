@@ -19,15 +19,30 @@ import {
   NetworkSnapshot
 } from '../main/ets/network/HarmonyNetworkMonitor';
 import {
+  AuthenticationState,
+  AuthenticationStateSnapshot,
   ApplicationStateSnapshot,
-  ApplicationStateStore
+  ApplicationStateStore,
+  HealthState,
+  HealthStateSnapshot,
+  VpnConnectionState,
+  VpnStateSnapshot
 } from '../main/ets/state/ApplicationState';
+import {
+  ProductionClientStatePolicy
+} from '../main/ets/app/ProductionClientStatePolicy';
+import {
+  ProductionExtensionEpochGate,
+  ProductionHostObservationGate
+} from '../main/ets/app/ProductionRuntimeGates';
 import {
   ProductionIpcStateAdmission,
   ProductionIpcStateSequenceGate
 } from '../main/ets/app/ProductionIpcBridge';
 import {
   ProductionIpcCodec,
+  ProductionIpcCommand,
+  ProductionIpcCommandAction,
   ProductionIpcStateKind,
   ProductionIpcStateMessage
 } from '../main/ets/app/ProductionIpcCodec';
@@ -74,9 +89,10 @@ function profile(index: number): TailscaleLoginProfileView {
     'https://controlplane.tailscale.com');
 }
 
-function productionSnapshot(): ProductionApplicationSnapshot {
-  const application: ApplicationStateSnapshot =
-    new ApplicationStateStore(100).snapshot();
+function productionSnapshot(
+  application: ApplicationStateSnapshot =
+    new ApplicationStateStore(100).snapshot()
+): ProductionApplicationSnapshot {
   const vpn: PlatformVpnSnapshot = new PlatformVpnSnapshot(
     PlatformVpnPhase.Unprepared,
     0,
@@ -171,6 +187,49 @@ export default function productionIpcBridgeTest(): void {
       expect(replacementHost.hostChanged).assertTrue();
     });
 
+    it('invalidatesInFlightExtensionStartupOnDestroy', 0, () => {
+      const gate: ProductionExtensionEpochGate =
+        new ProductionExtensionEpochGate();
+      const first: number = gate.begin();
+      expect(gate.isCurrent(first)).assertTrue();
+
+      gate.cancel();
+      expect(gate.isCurrent(first)).assertFalse();
+
+      const replacement: number = gate.begin();
+      expect(gate.isCurrent(replacement)).assertTrue();
+    });
+
+    it('replaysForegroundForFirstAndReplacementHosts', 0, () => {
+      const gate: ProductionHostObservationGate =
+        new ProductionHostObservationGate();
+      expect(gate.observe(stateMessage(
+        ProductionIpcStateKind.HostReady,
+        HOST_A,
+        '',
+        1))).assertTrue();
+      expect(gate.observe(stateMessage(
+        ProductionIpcStateKind.Snapshot,
+        HOST_A,
+        '',
+        2))).assertFalse();
+      expect(gate.observe(stateMessage(
+        ProductionIpcStateKind.HostReady,
+        HOST_B,
+        '',
+        1))).assertTrue();
+      expect(gate.observe(stateMessage(
+        ProductionIpcStateKind.HostStopping,
+        HOST_B,
+        '',
+        2))).assertFalse();
+      expect(gate.observe(stateMessage(
+        ProductionIpcStateKind.HostReady,
+        HOST_B,
+        '',
+        1))).assertTrue();
+    });
+
     it('roundTripsSnapshotsAsConcreteRedactedModels', 0, () => {
       const decoded: ProductionApplicationSnapshot =
         ProductionIpcCodec.decodeSnapshot(
@@ -186,6 +245,110 @@ export default function productionIpcBridgeTest(): void {
       expect(decoded.lifecycle).assertEqual(ProductionLifecyclePhase.Ready);
       expect(decoded.vpn.tunFd).assertEqual(-1);
       expect(decoded.application.updatedAtMs).assertEqual(100);
+    });
+
+    it('roundTripsSerializedTailnetReconnectCommands', 0, () => {
+      const command: ProductionIpcCommand =
+        new ProductionIpcCommand(
+          REQUEST_ID,
+          ProductionIpcCommandAction.ConnectTailnet,
+          1000);
+      const decoded: ProductionIpcCommand =
+        ProductionIpcCodec.decodeCommand(
+          ProductionIpcCodec.encodeCommand(command));
+
+      expect(decoded.requestId).assertEqual(REQUEST_ID);
+      expect(decoded.action).assertEqual(
+        ProductionIpcCommandAction.ConnectTailnet);
+    });
+
+    it('preservesConnectFailureResultsAcrossTheBoundary', 0, () => {
+      const message: ProductionIpcStateMessage =
+        new ProductionIpcStateMessage(
+          ProductionIpcStateKind.CommandResult,
+          HOST_A,
+          REQUEST_ID,
+          1,
+          1000,
+          ProductionCoordinatorResult.rejected(
+            ProductionCoordinatorResultCode.ConnectFailed,
+            'Tailnet reconnect failed'),
+          undefined,
+          [],
+          false,
+          false);
+      const decoded: ProductionIpcStateMessage =
+        ProductionIpcCodec.decodeStateMessage(
+          ProductionIpcCodec.encodeStateMessage(message));
+
+      expect(decoded.result !== undefined).assertTrue();
+      expect(decoded.result!.accepted).assertFalse();
+      expect(decoded.result!.code).assertEqual(
+        ProductionCoordinatorResultCode.ConnectFailed);
+    });
+
+    it('offersReconnectForSavedProfilesThatAreExplicitlyPaused', 0, () => {
+      const authentication: AuthenticationStateSnapshot =
+        new AuthenticationStateSnapshot(
+          AuthenticationState.Connecting,
+          'profile-1',
+          'Saved User',
+          'example.ts.net',
+          false,
+          'The saved profile is stopped',
+          undefined);
+      const vpn: VpnStateSnapshot = new VpnStateSnapshot(
+        VpnConnectionState.Stopped,
+        1,
+        false,
+        false,
+        false,
+        false,
+        'VPN is stopped',
+        undefined);
+
+      expect(ProductionClientStatePolicy.hasSavedIdentity(authentication))
+        .assertTrue();
+      expect(ProductionClientStatePolicy.isConnected(authentication, vpn))
+        .assertFalse();
+    });
+
+    it('redactsHealthWarningUrlsAndKeysBeforeUiHandoff', 0, () => {
+      const base: ApplicationStateSnapshot =
+        new ApplicationStateStore(100).snapshot();
+      const application: ApplicationStateSnapshot =
+        new ApplicationStateSnapshot(
+          base.revision,
+          base.updatedAtMs,
+          base.engineGeneration,
+          base.vpnGeneration,
+          base.engine,
+          base.authentication,
+          base.vpn,
+          base.tailnet,
+          base.network,
+          base.exitNode,
+          new HealthStateSnapshot(
+            HealthState.Warning,
+            [
+              'See https://login.tailscale.com/a?token=secret ' +
+              'with tskey-auth-secret'
+            ],
+            'A health warning is active',
+            undefined),
+          base.diagnostics,
+          base.operations);
+      const decoded: ProductionApplicationSnapshot =
+        ProductionIpcCodec.decodeSnapshot(
+          ProductionIpcCodec.encodeSnapshot(
+            productionSnapshot(application)));
+      const warning: string =
+        decoded.application.health.warnings[0];
+
+      expect(warning.includes('https://')).assertFalse();
+      expect(warning.includes('tskey-auth-secret')).assertFalse();
+      expect(warning.includes('[REDACTED_URL]')).assertTrue();
+      expect(warning.includes('[REDACTED_KEY]')).assertTrue();
     });
 
     it('surfacesBoundedProfileTruncationOnTheOuterResponse', 0, () => {

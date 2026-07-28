@@ -13,6 +13,7 @@ import {
 class RecordingClient implements VpnExtensionClient {
   startCount: number = 0;
   stopCount: number = 0;
+  lastStartWant: Want | undefined = undefined;
   readonly events: Array<string>;
   failStart: boolean = false;
 
@@ -22,6 +23,7 @@ class RecordingClient implements VpnExtensionClient {
 
   async start(want: Want): Promise<void> {
     this.startCount += 1;
+    this.lastStartWant = want;
     this.events.push('start-extension');
     if (this.failStart) {
       throw new Error('authorization denied token=secret');
@@ -59,6 +61,8 @@ export default function controllerTest(): void {
       expect(await controller.start()).assertTrue();
       expect(await controller.start()).assertFalse();
       expect(client.startCount).assertEqual(1);
+      expect(client.lastStartWant?.parameters?.['p2Diagnostic'])
+        .assertEqual(true);
     });
 
     it('stopsWorkerBeforeExtension', 0, async () => {

@@ -135,7 +135,10 @@ export class VpnController {
     const want: Want = {
       bundleName: APP_BUNDLE_NAME,
       moduleName: 'entry',
-      abilityName: VPN_EXTENSION_NAME
+      abilityName: VPN_EXTENSION_NAME,
+      parameters: {
+        'p2Diagnostic': true
+      }
     };
     return want;
   }
