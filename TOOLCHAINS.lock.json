@@ -59,7 +59,7 @@
   "patchSeries": {
     "directory": "toolchains/ohos-go/patches",
     "sha256Manifest": "toolchains/ohos-go/patches/SHA256SUMS",
-    "sha256ManifestHash": "1afe8e26119b5239f519dbbb587a4a10638db15ba714ffd97153479a63ccfab1"
+    "sha256ManifestHash": "c5567dc57eb68c265c9c7b5b6bc9be24c9f228c78404d9fb8364c4fa3e0ff5a1"
   },
   "resolvedAt": "2026-07-28T00:00:00Z"
 }

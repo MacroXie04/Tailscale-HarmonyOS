@@ -1,0 +1,53 @@
+From 8bb8c37f3e8de4c4be18cba22ba8e22a5cc3c811 Mon Sep 17 00:00:00 2001
+From: Tailscale HarmonyOS Contributors <noreply@example.invalid>
+Date: Tue, 28 Jul 2026 20:30:00 +0800
+Subject: [PATCH 9/9] go1.26: read early GODEBUG from musl environ
+
+The c-shared startup path calls getGodebugEarly before mallocinit. Reading
+/proc/self/environ there grows Go slices and can enter mallocgc before the
+allocator is ready, which crashes during OpenHarmony shared-library startup.
+
+Use the environ pointer captured by libpreinit and scan its C strings without
+allocating. If libc did not provide environ, defer GODEBUG parsing until after
+goenvs, as supported by the Go 1.26 schedinit path.
+---
+ src/runtime/proc.go | 25 +++++++++++++++++--------
+ 1 file changed, 17 insertions(+), 8 deletions(-)
+
+diff --git a/src/runtime/proc.go b/src/runtime/proc.go
+--- a/src/runtime/proc.go
++++ b/src/runtime/proc.go
+@@ -801,14 +801,24 @@ func getGodebugEarly() (string, bool) {
+ 		// GODEBUG directly.
+ 		// TODO(moehrmann): remove when general goenvs() can be called before cpuinit()
+ 
+-		// If the binary is an archive or a library, the operating system is Linux,
+-		// and the system uses Musl, then read the environment variables from the
+-		// /proc/self/environ file. Iterate over each null-terminated string read
+-		// from the file. If any string has the specified prefix, return that string.
+ 		if libmusl {
+-			for _, value := range readNullTerminatedStringsFromFile(procEnviron) {
+-				if stringslite.HasPrefix(value, prefix) {
+-					return value[len(prefix):], true
++			// c-shared startup reaches this point before mallocinit, so reading
++			// /proc/self/environ into Go slices is not safe. libpreinit captures
++			// libc's environ pointer before schedinit; scan those C strings
++			// directly without allocating.
++			if muslEnviron == nil {
++				// schedinit will parse GODEBUG after goenvs once the allocator
++				// is initialized.
++				return "", false
++			}
++			for i := int32(0); ; i++ {
++				p := argv_index(muslEnviron, i)
++				if p == nil {
++					break
++				}
++				s := unsafe.String(p, findnull(p))
++				if stringslite.HasPrefix(s, prefix) {
++					return gostringnocopy(p)[len(prefix):], true
+ 				}
+ 			}
+ 			return "", true
+-- 
+2.50.1

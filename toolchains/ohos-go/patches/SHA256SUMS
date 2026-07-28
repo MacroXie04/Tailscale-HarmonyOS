@@ -21,3 +21,4 @@ b3e7bf9fe94237f9ff739660ca9f55c23f00a497a7c57e75396c5b6a48f0d9c6  target-go1.26.
 2eeacaae16ec184ecbffabaea896630214953da734d929e7a18acf40034521ee  target-go1.26.5/0006-go1.26-harden-musl-proc-file-descriptor-handling.patch
 9316cff907efdd218a308f34b868d187683b381bb72a4ee0fe09f33d6f12aedb  target-go1.26.5/0007-go1.26-stamp-the-P1-OpenHarmony-toolchain.patch
 3b917a0270f7b0697f3700e18132b7840a335bc96431a21e4569f4b7a534ad83  target-go1.26.5/0008-go1.26-omit-donor-buildmode-shared-relocation-extens.patch
+48ef8e23e6acde23d8d25bd89b8148c01a2710bce95c33566ac6bbb108f80c4a  target-go1.26.5/0009-go1.26-read-early-GODEBUG-from-musl-environ.patch

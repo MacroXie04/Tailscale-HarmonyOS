@@ -6,3 +6,4 @@
 0006-go1.26-harden-musl-proc-file-descriptor-handling.patch
 0007-go1.26-stamp-the-P1-OpenHarmony-toolchain.patch
 0008-go1.26-omit-donor-buildmode-shared-relocation-extens.patch
+0009-go1.26-read-early-GODEBUG-from-musl-environ.patch

@@ -27,7 +27,7 @@
   "donorPatchDirectory": "patches/donor-go1.24.5",
   "targetPatchDirectory": "patches/target-go1.26.5",
   "patchChecksumManifest": "patches/SHA256SUMS",
-  "patchChecksumManifestSha256": "1afe8e26119b5239f519dbbb587a4a10638db15ba714ffd97153479a63ccfab1",
+  "patchChecksumManifestSha256": "c5567dc57eb68c265c9c7b5b6bc9be24c9f228c78404d9fb8364c4fa3e0ff5a1",
   "generatedArtifacts": [
     "libts_go_probe.so",
     "libts_go_probe.h"
