@@ -16,6 +16,25 @@ import {
   VpnRoutePlan,
   VpnRoutePlanner
 } from '../main/ets/vpn/VpnRoutePlanner';
+import {
+  AuthBrowserLauncher,
+  AuthUrlDescriptor,
+  AuthUrlPolicy,
+  LinkOpener
+} from '../main/ets/auth/AuthBrowserLauncher';
+
+class RecordingLinkOpener implements LinkOpener {
+  readonly opened: Array<string> = [];
+  shouldFail: boolean = false;
+
+  openLink(link: string): Promise<void> {
+    if (this.shouldFail) {
+      return Promise.reject(new Error('synthetic browser failure'));
+    }
+    this.opened.push(link);
+    return Promise.resolve();
+  }
+}
 
 export default function utilityTest(): void {
   describe('VpnUtilities', () => {
@@ -213,6 +232,100 @@ export default function utilityTest(): void {
       }
       expect(missingIpv4Rejected).assertTrue();
       expect(dnsWithoutRouterRejected).assertTrue();
+    });
+
+    it('allowsOnlyApprovedAuthenticationOriginsWithoutExposingParameters', 0, () => {
+      const descriptor: AuthUrlDescriptor = AuthUrlPolicy.validate(
+        'https://login.tailscale.com/a/example?token=synthetic-secret',
+        'https://controlplane.tailscale.com');
+      expect(descriptor.safeDisplay)
+        .assertEqual('https://login.tailscale.com/<redacted>');
+      expect(descriptor.safeDisplay.includes('synthetic-secret')).assertFalse();
+      expect(descriptor.customControlServer).assertFalse();
+
+      const custom: AuthUrlDescriptor = AuthUrlPolicy.validate(
+        'https://headscale.example.test/register/node?key=synthetic-secret',
+        'https://headscale.example.test');
+      expect(custom.customControlServer).assertTrue();
+
+      let wrongOriginRejected: boolean = false;
+      let credentialRejected: boolean = false;
+      let insecureRejected: boolean = false;
+      try {
+        AuthUrlPolicy.validate(
+          'https://login.tailscale.com.evil.example/a/example',
+          'https://controlplane.tailscale.com');
+      } catch (error) {
+        wrongOriginRejected = true;
+      }
+      try {
+        AuthUrlPolicy.validate(
+          'https://user:password@login.tailscale.com/a/example',
+          'https://controlplane.tailscale.com');
+      } catch (error) {
+        credentialRejected = true;
+      }
+      try {
+        AuthUrlPolicy.validate(
+          'http://login.tailscale.com/a/example',
+          'https://controlplane.tailscale.com');
+      } catch (error) {
+        insecureRejected = true;
+      }
+      expect(wrongOriginRejected).assertTrue();
+      expect(credentialRejected).assertTrue();
+      expect(insecureRejected).assertTrue();
+    });
+
+    it('opensOnlyValidatedAuthUrlsInForegroundAndSupportsReopenAndCancel', 0, async () => {
+      const opener: RecordingLinkOpener = new RecordingLinkOpener();
+      const launcher: AuthBrowserLauncher = new AuthBrowserLauncher(opener);
+      const descriptor: AuthUrlDescriptor = await launcher.open(
+        'https://login.tailscale.com/a/example?token=synthetic-secret',
+        'https://controlplane.tailscale.com',
+        true);
+      expect(descriptor.safeDisplay.includes('synthetic-secret')).assertFalse();
+      expect(opener.opened.length).assertEqual(1);
+      expect(launcher.hasPendingUrl()).assertTrue();
+      await launcher.openAgain(true);
+      expect(opener.opened.length).assertEqual(2);
+      launcher.cancel();
+      expect(launcher.hasPendingUrl()).assertFalse();
+
+      let backgroundRejected: boolean = false;
+      let reopenRejected: boolean = false;
+      try {
+        await launcher.open(
+          'https://login.tailscale.com/a/example',
+          'https://controlplane.tailscale.com',
+          false);
+      } catch (error) {
+        backgroundRejected = true;
+      }
+      try {
+        await launcher.openAgain(true);
+      } catch (error) {
+        reopenRejected = true;
+      }
+      expect(backgroundRejected).assertTrue();
+      expect(reopenRejected).assertTrue();
+    });
+
+    it('doesNotRememberAnAuthUrlWhenBrowserLaunchFails', 0, async () => {
+      const opener: RecordingLinkOpener = new RecordingLinkOpener();
+      opener.shouldFail = true;
+      const launcher: AuthBrowserLauncher = new AuthBrowserLauncher(opener);
+      let rejected: boolean = false;
+      try {
+        await launcher.open(
+          'https://login.tailscale.com/a/example',
+          'https://controlplane.tailscale.com',
+          true);
+      } catch (error) {
+        rejected = true;
+      }
+      expect(rejected).assertTrue();
+      expect(launcher.hasPendingUrl()).assertFalse();
     });
   });
 }
