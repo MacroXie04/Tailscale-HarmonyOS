@@ -7,6 +7,7 @@
 
 #include "data_path_manager.h"
 #include "engine_abi.h"
+#include "tailscale_engine_bridge.h"
 
 #include <atomic>
 #include <cerrno>
@@ -25,6 +26,7 @@ tailscale_harmony::DataPathManager g_data_path_manager;
 struct ModuleState {
     std::atomic<size_t> references{1};
     std::atomic<bool> cleanup_started{false};
+    tailscale_harmony::EngineBridgeEnvironment *engine_bridge = nullptr;
 };
 
 std::mutex g_owner_mutex;
@@ -576,6 +578,8 @@ void CleanupEnvironment(void *data)
 {
     ModuleState *module_state = static_cast<ModuleState *>(data);
     module_state->cleanup_started.store(true, std::memory_order_release);
+    tailscale_harmony::CleanupEngineBridge(module_state->engine_bridge);
+    module_state->engine_bridge = nullptr;
     try {
         {
             std::lock_guard<std::mutex> owner_lock(g_owner_mutex);
@@ -630,6 +634,14 @@ napi_value Init(napi_env env, napi_value exports)
             ReleaseModuleState(module_state);
         }
         return ThrowError(env, "ERR_NATIVE_NAPI", "could not register native module functions");
+    }
+    if (tailscale_harmony::DefineEngineBridge(
+            env, exports, &module_state->engine_bridge) != napi_ok) {
+        if (napi_remove_env_cleanup_hook(env, CleanupEnvironment, module_state) == napi_ok) {
+            ReleaseModuleState(module_state);
+        }
+        return ThrowError(
+            env, "ERR_NATIVE_NAPI", "could not register native engine functions");
     }
     return exports;
 }

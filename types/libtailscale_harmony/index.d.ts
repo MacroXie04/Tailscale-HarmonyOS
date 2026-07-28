@@ -48,6 +48,40 @@ export interface GoProbeStats {
   lastError: string;
 }
 
+export type NativeEngineEventType = 'log' | 'stateChanged';
+
+export interface NativeEngineEvent {
+  generation: number;
+  type: NativeEngineEventType;
+  level?: number;
+  message?: string;
+  payload?: Uint8Array;
+}
+
+export type NativePlatformRequestType =
+  'protectSocket' |
+  'vpnReconfigure' |
+  'secureStoreSet' |
+  'secureStoreGet' |
+  'secureStoreDelete';
+
+export interface NativePlatformRequest {
+  id: string;
+  generation: number;
+  type: NativePlatformRequestType;
+  socketFd?: number;
+  key?: string;
+  value?: Uint8Array;
+  routerConfig?: Uint8Array;
+  dnsConfig?: Uint8Array;
+}
+
+export interface NativeLocalApiResponse {
+  statusCode: number;
+  contentType: string;
+  body: Uint8Array;
+}
+
 /** Returns the native build, ABI version, and explicit engine mode. */
 export const nativeVersion: () => string;
 
@@ -95,3 +129,47 @@ export const getGoProbeStats: () => GoProbeStats;
  * destroys the probe off the ArkTS event loop.
  */
 export const stopGoProbe: () => Promise<void>;
+
+/**
+ * Creates the one process-owned production engine and returns its opaque
+ * generation. Stub and GoProbe builds reject instead of falling back.
+ */
+export const engineCreate: (stateDirectory: string) => Promise<number>;
+
+export const engineStart: (generation: number) => Promise<void>;
+export const engineSetPlatformReady:
+  (generation: number, ready: boolean) => Promise<void>;
+export const engineAttachTun:
+  (generation: number, tunFd: number, mtu: number) => Promise<void>;
+export const engineDetachTun: (generation: number) => Promise<void>;
+export const engineLocalApi:
+  (generation: number, method: string, path: string, body: Uint8Array,
+   timeoutMs: number) => Promise<NativeLocalApiResponse>;
+export const engineWatchNotifications:
+  (generation: number, enabled: boolean) => Promise<void>;
+export const engineNetworkChanged: (generation: number) => Promise<void>;
+export const engineStop: (generation: number) => Promise<void>;
+export const engineDestroy: (generation: number) => Promise<void>;
+
+/**
+ * Registers the single generation-scoped event handler. Registration must
+ * precede engine creation and is released with the ArkTS environment.
+ */
+export const registerEngineEventHandler:
+  (handler: (event: NativeEngineEvent) => void) => void;
+
+/**
+ * Registers the handler for synchronous platform requests. The handler runs
+ * on the ArkTS event loop and must acknowledge every request with
+ * completePlatformRequest; it must not await another serialized engine call
+ * first.
+ */
+export const registerPlatformRequestHandler:
+  (handler: (request: NativePlatformRequest) => void) => void;
+
+/**
+ * Completes a pending platform request. Returns false if it was cancelled,
+ * timed out, belongs to a stale generation, or was already completed.
+ */
+export const completePlatformRequest:
+  (id: string, resultCode: number, value?: Uint8Array) => boolean;

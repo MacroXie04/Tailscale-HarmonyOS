@@ -62,6 +62,8 @@ set(TS_HARMONY_NATIVE_SOURCES
     engine_abi.cpp
     go_probe_bridge.cpp
     data_path_manager.cpp
+    tailscale_engine_bridge_core.cpp
+    tailscale_engine_bridge.cpp
 )
 
 if(TS_HARMONY_ENGINE_MODE STREQUAL "Stub")

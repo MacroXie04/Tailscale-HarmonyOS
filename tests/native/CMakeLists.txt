@@ -12,6 +12,7 @@ add_library(tailscale_harmony_native_test_support STATIC
     "${TS_HARMONY_REPOSITORY_ROOT}/entry/src/main/cpp/engine_abi.cpp"
     "${TS_HARMONY_REPOSITORY_ROOT}/entry/src/main/cpp/go_probe_bridge.cpp"
     "${TS_HARMONY_REPOSITORY_ROOT}/entry/src/main/cpp/data_path_manager.cpp"
+    "${TS_HARMONY_REPOSITORY_ROOT}/entry/src/main/cpp/tailscale_engine_bridge_core.cpp"
     "${TS_HARMONY_REPOSITORY_ROOT}/engine/stub/tailscale_harmony_stub.cpp"
 )
 target_include_directories(tailscale_harmony_native_test_support PUBLIC
@@ -27,6 +28,9 @@ target_link_libraries(tailscale_harmony_native_test_support PUBLIC Threads::Thre
 add_executable(native_foundation_tests native_foundation_test.cpp)
 target_link_libraries(native_foundation_tests PRIVATE tailscale_harmony_native_test_support)
 
+add_executable(engine_bridge_core_tests engine_bridge_core_test.cpp)
+target_link_libraries(engine_bridge_core_tests PRIVATE tailscale_harmony_native_test_support)
+
 # Compile the public ABI from a C translation unit to prevent accidental C++
 # types or syntax from entering the stable boundary.
 add_library(abi_c_header_smoke OBJECT abi_c_header_smoke.c)
@@ -38,14 +42,18 @@ target_include_directories(abi_c_header_smoke PRIVATE
 if(MSVC)
     target_compile_options(tailscale_harmony_native_test_support PRIVATE /W4 /WX)
     target_compile_options(native_foundation_tests PRIVATE /W4 /WX)
+    target_compile_options(engine_bridge_core_tests PRIVATE /W4 /WX)
     target_compile_options(abi_c_header_smoke PRIVATE /W4 /WX)
 else()
     target_compile_options(tailscale_harmony_native_test_support PRIVATE
         -Wall -Wextra -Wpedantic -Werror)
     target_compile_options(native_foundation_tests PRIVATE
         -Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(engine_bridge_core_tests PRIVATE
+        -Wall -Wextra -Wpedantic -Werror)
     target_compile_options(abi_c_header_smoke PRIVATE
         -Wall -Wextra -Wpedantic -Werror)
 endif()
 
 add_test(NAME native_foundation_tests COMMAND native_foundation_tests)
+add_test(NAME engine_bridge_core_tests COMMAND engine_bridge_core_tests)
