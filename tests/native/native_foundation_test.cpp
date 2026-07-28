@@ -492,8 +492,8 @@ void TestEngineAbiStubLifecycleAndOwnership()
 {
     RequireEqual(ts_abi_version(), TS_HARMONY_ABI_VERSION_CURRENT, "ABI version");
     RequireEqual(
-        TS_HARMONY_ABI_VERSION_CURRENT, uint32_t{0x01001000U},
-        "ABI 1.1 encoding");
+        TS_HARMONY_ABI_VERSION_CURRENT, uint32_t{0x01002000U},
+        "ABI 1.2 encoding");
     RequireEqual(
         static_cast<size_t>(TS_PLATFORM_CALLBACKS_V1_SIZE),
         offsetof(ts_platform_callbacks, secure_store_delete),
@@ -541,6 +541,45 @@ void TestEngineAbiStubLifecycleAndOwnership()
     RequireEqual(
         ts_engine_destroy(&prefix_compatible_engine), TS_RESULT_OK,
         "prefix-compatible engine destroy");
+
+    ts_engine *invalid_role_engine = reinterpret_cast<ts_engine *>(uintptr_t{1});
+    RequireEqual(
+        ts_engine_create_v2(
+            &callbacks,
+            "",
+            static_cast<ts_engine_role>(0),
+            &invalid_role_engine),
+        TS_RESULT_INVALID_ARGUMENT,
+        "versioned create must reject an unknown runtime role");
+    Require(
+        invalid_role_engine == nullptr,
+        "failed role-aware create must clear the output handle");
+
+    ts_engine *authentication_engine = nullptr;
+    RequireEqual(
+        ts_engine_create_v2(
+            &callbacks,
+            "",
+            TS_ENGINE_ROLE_AUTHENTICATION,
+            &authentication_engine),
+        TS_RESULT_OK,
+        "authentication engine create");
+    RequireEqual(
+        ts_engine_start(authentication_engine),
+        TS_RESULT_OK,
+        "authentication engine start");
+    RequireEqual(
+        ts_engine_attach_tun(authentication_engine, STDIN_FILENO, 1280U),
+        TS_RESULT_NOT_SUPPORTED,
+        "authentication role must reject TUN attach");
+    RequireEqual(
+        ts_engine_detach_tun(authentication_engine),
+        TS_RESULT_NOT_SUPPORTED,
+        "authentication role must reject TUN detach");
+    RequireEqual(
+        ts_engine_destroy(&authentication_engine),
+        TS_RESULT_OK,
+        "authentication engine destroy");
 
     ts_engine *engine = nullptr;
     RequireEqual(ts_engine_create(&callbacks, "", &engine), TS_RESULT_OK, "engine create");

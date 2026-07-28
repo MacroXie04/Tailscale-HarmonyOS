@@ -8,9 +8,8 @@ import {
 /**
  * Pure production-UI policy kept independent from ArkUI lifecycle code.
  *
- * LocalBackend reports a saved profile with WantRunning=false as Connecting,
- * not SignedOut. Identity metadata therefore distinguishes an explicitly
- * paused profile from a first-login connection attempt.
+ * LoginController reports a saved profile with WantRunning=false as SignedIn,
+ * keeping account authentication separate from VPN connectivity.
  */
 export class ProductionClientStatePolicy {
   static hasSavedIdentity(
@@ -23,7 +22,8 @@ export class ProductionClientStatePolicy {
       authentication.selectedProfileId.length > 0 ||
       authentication.accountDisplayName.length > 0 ||
       authentication.tailnetName.length > 0;
-    return authentication.state === AuthenticationState.Connecting &&
+    return (authentication.state === AuthenticationState.SignedIn ||
+      authentication.state === AuthenticationState.Connecting) &&
       identityAvailable;
   }
 

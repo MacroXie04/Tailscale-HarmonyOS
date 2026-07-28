@@ -16,6 +16,7 @@ export enum EngineState {
 
 export enum AuthenticationState {
   SignedOut = 'SignedOut',
+  SignedIn = 'SignedIn',
   PreparingBackend = 'PreparingBackend',
   WaitingForAuthURL = 'WaitingForAuthURL',
   OpeningBrowser = 'OpeningBrowser',

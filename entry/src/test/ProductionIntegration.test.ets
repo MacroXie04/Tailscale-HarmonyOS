@@ -39,6 +39,7 @@ import {
   SecureStorePlatformService
 } from '../main/ets/integration/PlatformVpnBroker';
 import {
+  ProductionCoordinatorRole,
   ProductionCoordinatorResult,
   ProductionLifecyclePhase,
   TailscaleApplicationCoordinator
@@ -436,6 +437,15 @@ class RecordingEngine implements ProductionEngineBridge {
     this.eventHandler = handler;
   }
 
+  emitEvent(event: EngineEvent): void {
+    const handler: EngineEventHandler | undefined =
+      this.eventHandler;
+    if (handler === undefined) {
+      throw new Error('event handler missing');
+    }
+    handler(event);
+  }
+
   registerPlatformRequestHandler(
     handler: PlatformRequestHandler
   ): void {
@@ -508,6 +518,7 @@ class RecordingEngine implements ProductionEngineBridge {
 
 class ProfileAwareRecordingEngine extends RecordingEngine {
   readonly localApiRequests: string[] = [];
+  failWantRunningPause: boolean = false;
   private wantRunningValue: boolean = true;
 
   async localApi(
@@ -538,8 +549,14 @@ class ProfileAwareRecordingEngine extends RecordingEngine {
         const masked: WantRunningWire = JSON.parse(
           new TextDecoder().decode(body));
         if (masked.WantRunningSet === true) {
-          this.wantRunningValue =
+          const requestedWantRunning: boolean =
             masked.WantRunning === true;
+          if (!requestedWantRunning &&
+            this.failWantRunningPause) {
+            throw new Error(
+              'synthetic WantRunning pause persistence failure');
+          }
+          this.wantRunningValue = requestedWantRunning;
           if (this.wantRunningValue) {
             await this.requestActiveReconfigure(generation);
           }
@@ -901,7 +918,7 @@ export default function productionIntegrationTest(): void {
         expect(broker.snapshot().phase)
           .assertEqual(PlatformVpnPhase.ProtectionReady);
         expect(coordinator.snapshot().application.authentication.state)
-          .assertEqual(AuthenticationState.Connecting);
+          .assertEqual(AuthenticationState.SignedIn);
 
         expect((await coordinator.connectTailnet()).accepted)
           .assertTrue();
@@ -910,6 +927,161 @@ export default function productionIntegrationTest(): void {
         expect(coordinator.snapshot().application.authentication.state)
           .assertEqual(AuthenticationState.Running);
         await coordinator.stop();
+      });
+
+    it('failsClosedVpnRoleWhenReauthPauseCannotBePersisted',
+      0, async () => {
+        const events: Array<string> = [];
+        const engine: ProfileAwareRecordingEngine =
+          new ProfileAwareRecordingEngine(events);
+        engine.emitInitialPlatformRequests = true;
+        const coordinator: TailscaleApplicationCoordinator =
+          new TailscaleApplicationCoordinator(
+            engine,
+            new PlatformVpnBroker(
+              new RecordingConnectionProvider(events),
+              engine),
+            new SecureStorePlatformService(
+              new InMemorySecureStore()),
+            new RecordingNetworkFactory(events),
+            new AuthBrowserLauncher(
+              new RecordingLinkOpener(events)),
+            new FixedClock());
+
+        expect((await coordinator.initialize('/private/state')).accepted)
+          .assertTrue();
+        expect((await coordinator.recoverSavedProfile()).accepted)
+          .assertTrue();
+        coordinator.setForeground(true);
+        engine.failWantRunningPause = true;
+        events.splice(0, events.length);
+
+        engine.emitEvent({
+          generation: coordinator.snapshot().engineGeneration,
+          type: 'stateChanged',
+          logLevel: 0,
+          message: '',
+          payload: text(
+            '{"schema":1,"generation":1,"type":"BrowseToURL",' +
+              '"url":"https://login.tailscale.com/a/reauth"}')
+        });
+        await new Promise<void>((resolve: () => void): void => {
+          setTimeout(resolve, 0);
+        });
+
+        expect(coordinator.snapshot().application.authentication.state)
+          .assertEqual(AuthenticationState.Error);
+        expect(coordinator.snapshot().lifecycle)
+          .assertEqual(ProductionLifecyclePhase.FailedClosed);
+        expect(coordinator.snapshot().application.vpn.failClosed)
+          .assertTrue();
+        expect(events.indexOf('browser:open')).assertEqual(-1);
+        expect(events.indexOf('engine:stop') >= 0).assertTrue();
+        expect(events.indexOf('engine:destroy') >= 0).assertTrue();
+        expect(events.indexOf('vpn:destroy')).assertEqual(-1);
+
+        engine.failWantRunningPause = false;
+        expect((await coordinator.stop()).accepted).assertTrue();
+      });
+
+    it('keepsAuthenticationRoleInErrorWhenReauthPauseCannotPersist',
+      0, async () => {
+        const events: Array<string> = [];
+        const engine: ProfileAwareRecordingEngine =
+          new ProfileAwareRecordingEngine(events);
+        const coordinator: TailscaleApplicationCoordinator =
+          new TailscaleApplicationCoordinator(
+            engine,
+            new PlatformVpnBroker(
+              new RecordingConnectionProvider(events),
+              engine),
+            new SecureStorePlatformService(
+              new InMemorySecureStore()),
+            new RecordingNetworkFactory(events),
+            new AuthBrowserLauncher(
+              new RecordingLinkOpener(events)),
+            new FixedClock(),
+            undefined,
+            ProductionCoordinatorRole.Authentication);
+
+        expect((await coordinator.initialize('/private/state')).accepted)
+          .assertTrue();
+        expect((await coordinator.recoverSavedProfile()).accepted)
+          .assertTrue();
+        coordinator.setForeground(true);
+        engine.failWantRunningPause = true;
+        events.splice(0, events.length);
+
+        engine.emitEvent({
+          generation: coordinator.snapshot().engineGeneration,
+          type: 'stateChanged',
+          logLevel: 0,
+          message: '',
+          payload: text(
+            '{"schema":1,"generation":1,"type":"BrowseToURL",' +
+              '"url":"https://login.tailscale.com/a/reauth"}')
+        });
+        await new Promise<void>((resolve: () => void): void => {
+          setTimeout(resolve, 0);
+        });
+
+        expect(coordinator.snapshot().application.authentication.state)
+          .assertEqual(AuthenticationState.Error);
+        expect(coordinator.snapshot().lifecycle)
+          .assertEqual(ProductionLifecyclePhase.Ready);
+        expect(events.indexOf('browser:open')).assertEqual(-1);
+        expect(events.indexOf('engine:stop')).assertEqual(-1);
+        expect(events.indexOf('engine:destroy')).assertEqual(-1);
+
+        engine.failWantRunningPause = false;
+        expect((await coordinator.stop()).accepted).assertTrue();
+      });
+
+    it('releasesAuthenticationEngineBeforeVpnHandoff',
+      0, async () => {
+        const events: Array<string> = [];
+        const engine: ProfileAwareRecordingEngine =
+          new ProfileAwareRecordingEngine(events);
+        const coordinator: TailscaleApplicationCoordinator =
+          new TailscaleApplicationCoordinator(
+            engine,
+            new PlatformVpnBroker(
+              new RecordingConnectionProvider(events),
+              engine),
+            new SecureStorePlatformService(
+              new InMemorySecureStore()),
+            new RecordingNetworkFactory(events),
+            new AuthBrowserLauncher(
+              new RecordingLinkOpener(events)),
+            new FixedClock(),
+            undefined,
+            ProductionCoordinatorRole.Authentication);
+
+        expect((await coordinator.initialize('/private/state')).accepted)
+          .assertTrue();
+        expect((await coordinator.recoverSavedProfile()).accepted)
+          .assertTrue();
+        expect(coordinator.snapshot().application.authentication.state)
+          .assertEqual(AuthenticationState.SignedIn);
+        expect(coordinator.snapshot().application.vpn.authorizationGranted)
+          .assertFalse();
+        expect(coordinator.snapshot().application.vpn.socketProtectionReady)
+          .assertFalse();
+        expect(events.includes('vpn:create')).assertFalse();
+        expect((await coordinator.connectTailnet()).accepted)
+          .assertFalse();
+
+        const handoff: ProductionCoordinatorResult =
+          await coordinator.prepareVpnHandoff();
+        expect(handoff.accepted).assertTrue();
+        expect(coordinator.snapshot().lifecycle)
+          .assertEqual(ProductionLifecyclePhase.Stopped);
+        expect(events.indexOf('engine:watch:false'))
+          .assertLess(events.indexOf('engine:ready:false'));
+        expect(events.indexOf('engine:ready:false'))
+          .assertLess(events.indexOf('engine:stop'));
+        expect(events.indexOf('engine:stop'))
+          .assertLess(events.indexOf('engine:destroy'));
       });
 
     it('flushesAVpnReconfigureFromABackgroundGoCallback',

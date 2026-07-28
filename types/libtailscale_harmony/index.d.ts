@@ -134,7 +134,10 @@ export const stopGoProbe: () => Promise<void>;
  * Creates the one process-owned production engine and returns its opaque
  * generation. Stub and GoProbe builds reject instead of falling back.
  */
-export const engineCreate: (stateDirectory: string) => Promise<number>;
+export const engineCreate: (
+  stateDirectory: string,
+  runtimeRole: number
+) => Promise<number>;
 
 export const engineStart: (generation: number) => Promise<void>;
 export const engineSetPlatformReady:

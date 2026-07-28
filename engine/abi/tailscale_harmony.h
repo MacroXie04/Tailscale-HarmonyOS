@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 #define TS_HARMONY_ABI_VERSION_MAJOR 1U
-#define TS_HARMONY_ABI_VERSION_MINOR 1U
+#define TS_HARMONY_ABI_VERSION_MINOR 2U
 #define TS_HARMONY_ABI_VERSION_PATCH 0U
 #define TS_HARMONY_ABI_VERSION_ENCODE(major, minor, patch) \
     ((((uint32_t)(major) & 0xFFU) << 24U) | (((uint32_t)(minor) & 0xFFFU) << 12U) | \
@@ -57,6 +57,17 @@ enum ts_result_code {
     TS_RESULT_CANCELLED = 10,
     TS_RESULT_PLATFORM_NOT_READY = 11,
     TS_RESULT_SECURE_STORE_ERROR = 12,
+};
+
+/*
+ * Runtime roles are explicit because an authentication owner must never
+ * acquire an OS VPN, TUN descriptor, route, DNS, or socket-protection
+ * callback. The legacy create entry point remains VPN-compatible.
+ */
+typedef int32_t ts_engine_role;
+enum ts_engine_role_code {
+    TS_ENGINE_ROLE_AUTHENTICATION = 1,
+    TS_ENGINE_ROLE_VPN = 2,
 };
 
 typedef int32_t ts_log_level;
@@ -173,12 +184,27 @@ TS_HARMONY_API const char *ts_result_string(ts_result result);
 /*
  * callbacks and state_directory are copied before create returns. Function
  * pointers and callbacks->context are retained by value; the object referenced
- * by context must remain valid until destroy returns. callbacks may be NULL in
- * stub-only operation. *out_engine is NULL on every failure.
+ * by context must remain valid until destroy returns. A non-empty
+ * state_directory also owns the app-private
+ * .tailscale-harmony-engine.lock until destroy, so authentication and VPN
+ * processes cannot use the same identity concurrently. A lock conflict
+ * returns TS_RESULT_ALREADY_RUNNING. callbacks may be NULL in stub-only
+ * operation. *out_engine is NULL on every failure.
  */
 TS_HARMONY_API ts_result ts_engine_create(
     const ts_platform_callbacks *callbacks,
     const char *state_directory,
+    ts_engine **out_engine);
+
+/*
+ * ABI 1.2 role-aware create. Authentication runs only the control-plane
+ * backend and LocalAPI. VPN preserves the fail-closed platform callback and
+ * TUN semantics of ts_engine_create.
+ */
+TS_HARMONY_API ts_result ts_engine_create_v2(
+    const ts_platform_callbacks *callbacks,
+    const char *state_directory,
+    ts_engine_role role,
     ts_engine **out_engine);
 
 /*

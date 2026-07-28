@@ -32,8 +32,11 @@ import {
   ProductionClientStatePolicy
 } from '../main/ets/app/ProductionClientStatePolicy';
 import {
+  ProductionExtensionLifecycleGate,
   ProductionExtensionEpochGate,
-  ProductionHostObservationGate
+  ProductionHostLifecycleGate,
+  ProductionHostObservationGate,
+  ProductionHostStopObservation
 } from '../main/ets/app/ProductionRuntimeGates';
 import {
   ProductionIpcStateAdmission,
@@ -187,6 +190,74 @@ export default function productionIpcBridgeTest(): void {
       expect(replacementHost.hostChanged).assertTrue();
     });
 
+    it('discoversReplacementAfterStoppingAndRejectsRetiredHostState',
+      0, () => {
+        const gate: ProductionIpcStateSequenceGate =
+          new ProductionIpcStateSequenceGate();
+        expect(gate.accept(
+          stateMessage(
+            ProductionIpcStateKind.HostReady,
+            HOST_A,
+            '',
+            1),
+          false).accepted).assertTrue();
+        expect(gate.accept(
+          stateMessage(
+            ProductionIpcStateKind.HostStopping,
+            HOST_A,
+            '',
+            2),
+          false).accepted).assertTrue();
+
+        expect(gate.accept(
+          stateMessage(
+            ProductionIpcStateKind.Snapshot,
+            HOST_A,
+            '',
+            3),
+          false).accepted).assertFalse();
+        expect(gate.accept(
+          stateMessage(
+            ProductionIpcStateKind.HostReady,
+            HOST_A,
+            '',
+            4),
+          false).accepted).assertFalse();
+        expect(gate.accept(
+          stateMessage(
+            ProductionIpcStateKind.CommandResult,
+            HOST_B,
+            REQUEST_ID,
+            1),
+          false).accepted).assertFalse();
+
+        const discovered: ProductionIpcStateAdmission =
+          gate.accept(
+            stateMessage(
+              ProductionIpcStateKind.CommandResult,
+              HOST_B,
+              REQUEST_ID,
+              1),
+            true);
+        expect(discovered.accepted).assertTrue();
+        expect(discovered.hostChanged).assertTrue();
+        expect(discovered.notifyListener).assertTrue();
+        expect(gate.accept(
+          stateMessage(
+            ProductionIpcStateKind.Snapshot,
+            HOST_B,
+            '',
+            2),
+          false).accepted).assertTrue();
+        expect(gate.accept(
+          stateMessage(
+            ProductionIpcStateKind.HostReady,
+            HOST_A,
+            '',
+            5),
+          false).accepted).assertFalse();
+      });
+
     it('invalidatesInFlightExtensionStartupOnDestroy', 0, () => {
       const gate: ProductionExtensionEpochGate =
         new ProductionExtensionEpochGate();
@@ -229,6 +300,143 @@ export default function productionIpcBridgeTest(): void {
         '',
         1))).assertTrue();
     });
+
+    it('quarantinesRecoveryUntilTheSameHostEpochStopsCleanly',
+      0, () => {
+        const gate: ProductionHostLifecycleGate =
+          new ProductionHostLifecycleGate();
+        const epoch: number = gate.beginStart();
+
+        expect(epoch > 0).assertTrue();
+        expect(gate.quarantine(epoch)).assertTrue();
+        expect(gate.recoveryQuarantined()).assertTrue();
+        expect(gate.observeHostActive(HOST_A)).assertEqual(epoch);
+        expect(gate.recoveryQuarantined()).assertTrue();
+
+        const stopped: ProductionHostStopObservation =
+          gate.observeHostStopping(
+            HOST_A, true, false, false, true);
+        expect(stopped.accepted).assertTrue();
+        expect(stopped.epoch).assertEqual(epoch);
+        expect(stopped.recoverNow).assertTrue();
+        expect(gate.recoveryQuarantined()).assertFalse();
+        expect(gate.blocksAuthenticationRecovery()).assertFalse();
+      });
+
+    it('doesNotConsumeHostARecoveryForAReplacementHostB',
+      0, () => {
+        const gate: ProductionHostLifecycleGate =
+          new ProductionHostLifecycleGate();
+        const epochA: number = gate.beginStart();
+        expect(gate.observeHostActive(HOST_A)).assertEqual(epochA);
+        const stoppedA: ProductionHostStopObservation =
+          gate.observeHostStopping(
+            HOST_A, true, true, false, true);
+        expect(stoppedA.accepted).assertTrue();
+        expect(stoppedA.recoverNow).assertFalse();
+
+        const epochB: number = gate.observeHostActive(HOST_B);
+        expect(epochB > epochA).assertTrue();
+        const lateA: ProductionHostStopObservation =
+          gate.observeHostStopping(
+            HOST_A, true, true, false, true);
+        expect(lateA.accepted).assertFalse();
+        const stoppedB: ProductionHostStopObservation =
+          gate.observeHostStopping(
+            HOST_B, false, true, false, true);
+        expect(stoppedB.accepted).assertTrue();
+        expect(stoppedB.recoverNow).assertFalse();
+        expect(gate.recoveryQuarantined()).assertTrue();
+        const lateAAfterBStopped: ProductionHostStopObservation =
+          gate.observeHostStopping(
+            HOST_A, true, false, false, true);
+        expect(lateAAfterBStopped.accepted).assertFalse();
+        expect(gate.finishConnect(
+          epochA, false, true, false)).assertFalse();
+        expect(gate.confirmExplicitCleanup(epochA)).assertFalse();
+        expect(gate.recoveryQuarantined()).assertTrue();
+      });
+
+    it('doesNotReleaseHostAQuarantineWhenHostBStopsCleanly',
+      0, () => {
+        const gate: ProductionHostLifecycleGate =
+          new ProductionHostLifecycleGate();
+        const epochA: number = gate.beginStart();
+        expect(gate.observeHostActive(HOST_A)).assertEqual(epochA);
+        const unresolvedA: ProductionHostStopObservation =
+          gate.observeHostStopping(
+            HOST_A, false, false, false, true);
+        expect(unresolvedA.accepted).assertTrue();
+        expect(gate.recoveryQuarantined()).assertTrue();
+
+        const epochB: number = gate.observeHostActive(HOST_B);
+        expect(epochB > epochA).assertTrue();
+        const stoppedB: ProductionHostStopObservation =
+          gate.observeHostStopping(
+            HOST_B, true, false, false, true);
+        expect(stoppedB.accepted).assertTrue();
+        expect(stoppedB.recoverNow).assertFalse();
+        expect(gate.recoveryQuarantined()).assertTrue();
+        expect(gate.blocksAuthenticationRecovery()).assertTrue();
+        expect(gate.confirmExplicitCleanup(epochB)).assertTrue();
+        expect(gate.recoveryQuarantined()).assertTrue();
+      });
+
+    it('usesOnlyTheMatchingLateStartRejectionToReleaseQuarantine',
+      0, () => {
+        const gate: ProductionHostLifecycleGate =
+          new ProductionHostLifecycleGate();
+        const epochA: number = gate.beginStart();
+        expect(gate.quarantine(epochA)).assertTrue();
+        const rejectedA: ProductionHostStopObservation =
+          gate.observeStartRejected(
+            epochA, false, false, true);
+        expect(rejectedA.accepted).assertTrue();
+        expect(rejectedA.recoverNow).assertTrue();
+        expect(gate.recoveryQuarantined()).assertFalse();
+
+        const epochB: number = gate.beginStart();
+        expect(epochB > epochA).assertTrue();
+        expect(gate.quarantine(epochB)).assertTrue();
+        const staleA: ProductionHostStopObservation =
+          gate.observeStartRejected(
+            epochA, false, false, true);
+        expect(staleA.accepted).assertFalse();
+        expect(gate.recoveryQuarantined()).assertTrue();
+      });
+
+    it('serializesExtensionCreateBehindPriorDestroyCleanup',
+      0, async () => {
+        const gate: ProductionExtensionLifecycleGate =
+          new ProductionExtensionLifecycleGate();
+        const events: string[] = [];
+        let releaseDestroy: () => void = (): void => {
+        };
+        const destroyBarrier: Promise<void> =
+          new Promise<void>((resolve: () => void): void => {
+            releaseDestroy = resolve;
+          });
+        const destroy: Promise<boolean> =
+          gate.run(async (): Promise<boolean> => {
+            events.push('destroy:start');
+            await destroyBarrier;
+            events.push('destroy:end');
+            return true;
+          });
+        const create: Promise<boolean> =
+          gate.run(async (): Promise<boolean> => {
+            events.push('create');
+            return true;
+          });
+
+        await Promise.resolve();
+        expect(events.join(',')).assertEqual('destroy:start');
+        releaseDestroy();
+        expect(await destroy).assertTrue();
+        expect(await create).assertTrue();
+        expect(events.join(','))
+          .assertEqual('destroy:start,destroy:end,create');
+      });
 
     it('roundTripsSnapshotsAsConcreteRedactedModels', 0, () => {
       const decoded: ProductionApplicationSnapshot =
@@ -290,7 +498,7 @@ export default function productionIpcBridgeTest(): void {
     it('offersReconnectForSavedProfilesThatAreExplicitlyPaused', 0, () => {
       const authentication: AuthenticationStateSnapshot =
         new AuthenticationStateSnapshot(
-          AuthenticationState.Connecting,
+          AuthenticationState.SignedIn,
           'profile-1',
           'Saved User',
           'example.ts.net',
@@ -311,6 +519,30 @@ export default function productionIpcBridgeTest(): void {
         .assertTrue();
       expect(ProductionClientStatePolicy.isConnected(authentication, vpn))
         .assertFalse();
+
+      const base: ApplicationStateSnapshot =
+        new ApplicationStateStore(100).snapshot();
+      const application: ApplicationStateSnapshot =
+        new ApplicationStateSnapshot(
+          base.revision,
+          base.updatedAtMs,
+          base.engineGeneration,
+          base.vpnGeneration,
+          base.engine,
+          authentication,
+          vpn,
+          base.tailnet,
+          base.network,
+          base.exitNode,
+          base.health,
+          base.diagnostics,
+          base.operations);
+      const decoded: ProductionApplicationSnapshot =
+        ProductionIpcCodec.decodeSnapshot(
+          ProductionIpcCodec.encodeSnapshot(
+            productionSnapshot(application)));
+      expect(decoded.application.authentication.state)
+        .assertEqual(AuthenticationState.SignedIn);
     });
 
     it('redactsHealthWarningUrlsAndKeysBeforeUiHandoff', 0, () => {

@@ -17,6 +17,11 @@ The same run requested the 25-cycle P2 harness and entered
 VPN authorization dialog/service. `VpnExtensionAbility.onCreate` was never
 observed. No real VPN descriptor was created or attached.
 
+That was the historical diagnostic sequence. The production client now has a
+UI-process authentication role that is intended to sign in with
+`WantRunning=false` before any VPN request. The recorded run did not exercise
+that role, so it proves neither success nor failure of login-before-VPN.
+
 The local diagnostic source for that observation is
 `build/p2-device-evidence/run.PnKoJM/target-first-process.hilog`. It is a
 generated evidence artifact, not a source file to commit, and any shared copy
@@ -60,7 +65,10 @@ the earlier signed GoProbe run is device evidence.
 | Production `Tailscale` signed HAP | Passed locally | HAP/native code signatures and production payload verify; install/runtime remain separate gates |
 | Production signed-HAP install and launch | Blocked | No `hdc` target was available and explicit emulator reconnect failed |
 | Cross-process command/state/auth bridge | Build verified | Schema and CommonEvent endpoints compile; no target extension process ran |
-| Real target login and persisted identity | Blocked | No VPN/engine session |
+| Launch/sign-in without VPN authorization | Blocked | No production-mode target run exercised the UI authentication role |
+| Authentication-role callback isolation | Blocked | No target evidence that login emitted no TUN/route/DNS/protect callback |
+| Real target login and persisted identity | Blocked | No production authentication-role/HUKS session; no structural dependency on VPN permission remains |
+| Strict authentication-to-VPN handoff | Blocked | No target teardown/0600 lock/extension recovery evidence |
 | Peer-to-peer and DERP traffic | Blocked | No authenticated target session |
 | Mandatory socket-protection trace | Blocked | No target outer sockets |
 | Network transition and DNS/MagicDNS | Blocked | No integrated VPN session |
@@ -116,33 +124,56 @@ target TUN gate.
 
 ## Required P3-P6 scenario
 
-After P2 passes, validate the production `Tailscale` engine with a dedicated
-test tailnet and at least two controlled peers:
+Validate the production `Tailscale` engine with a dedicated test tailnet and
+at least two controlled peers. Authentication and persistence can be tested
+before the P2 VPN gate; packet-path steps still require P2 to pass:
 
 1. Install a locally signed production-engine HAP on the VPN-capable target.
-2. Confirm the UIAbility and VPN extension have distinct process IDs and that
-   a fresh `HostReady` snapshot crosses the same-bundle IPC bridge.
-3. Complete interactive login through the correlated foreground browser
-   handshake without recording the auth URL or credentials.
-4. Confirm BackendState reaches Running and record only redacted node/status
-   fields.
-5. Relaunch and reboot, then confirm the same node identity without another
-   unintended login.
-6. Exercise stale, duplicate, old-host, timeout, UI-background, and independent
-   process-restart IPC cases without creating a positive state or duplicate
-   lifecycle mutation.
-7. Exchange tailnet traffic in both directions with one peer.
-8. Exercise a path that uses DERP and distinguish it from a direct path.
-9. Change Wi-Fi/cellular state and verify protected rebind plus traffic
-   recovery.
-10. Validate public DNS fallback and a MagicDNS name without leaking
-   tailnet-only queries.
-11. Select a controlled Exit Node, test IPv4 public egress, DNS behavior,
-   excluded local routes, and fail-closed protection errors.
-12. Test dual-stack physical service and verify the documented IPv6
+2. Launch the production page and prove no system VPN authorization request is
+   made.
+3. Complete interactive login from the UI-process authentication role without
+   recording the auth URL or credentials. Confirm `SignedIn`,
+   `WantRunning=false`, no TUN, and no route/DNS/protect callback.
+4. Choose a controlled Exit Node while disconnected. Confirm only the
+   preference changes; there is no default route or active/public-egress
+   claim.
+5. Relaunch and reboot before connecting, then confirm the same HUKS-backed
+   identity and preference without another unintended login.
+6. Press **Connect** and prove the authentication coordinator stopped,
+   destroyed its engine, and released the fixed owner-only `fcntl` lock before
+   VPN authorization began.
+7. Deny authorization once and confirm the app restores the signed-in,
+   disconnected authentication role only after extension ownership is absent.
+   Separately let authorization exceed two minutes, verify the app requests
+   extension stop, and confirm recovery occurs only after successful
+   `StopExtension` cleanup or a clean `HostStopping` snapshot with lifecycle
+   `Stopped`.
+8. Approve authorization, confirm the UIAbility and VPN extension have
+   distinct process IDs, and observe a fresh `HostReady` snapshot through the
+   same-bundle IPC bridge.
+9. Confirm the extension acquired the lock, recovered the same profile, set
+   `WantRunning=true`, and reached BackendState `Running`; record only
+   redacted node/status fields.
+10. Trigger extension-owned reauthentication and prove browser success leaves
+    `WantRunning=false` until another explicit **Connect**.
+11. Trigger successful system extension cleanup and prove its clean
+    `HostStopping`/`Stopped` event automatically restores the authentication
+    owner. Confirm an unclean host loss does not.
+12. Exercise stale, duplicate, old-host, timeout, UI-background, lock-conflict,
+    and independent process-restart cases without creating a positive state or
+    duplicate lifecycle mutation.
+13. Exchange tailnet traffic in both directions with one peer and exercise a
+    DERP path distinct from a direct path.
+14. Change Wi-Fi/cellular state and verify protected rebind plus traffic
+    recovery.
+15. Validate public DNS fallback and a MagicDNS name without leaking
+    tailnet-only queries.
+16. Apply the saved controlled Exit Node and test IPv4 public egress, DNS
+    behavior, excluded local routes, and fail-closed protection errors.
+17. Test dual-stack physical service and verify the documented IPv6
     fail-closed result rather than bypass.
-13. Disconnect explicitly and verify engine/TUN teardown, route restoration,
-    system DNS restoration, and no leaked descriptors or goroutines.
+18. Disconnect explicitly and verify engine/TUN teardown, route restoration,
+    system DNS restoration, and no leaked descriptors, locks, or goroutines.
 
 Post-attach route or DNS changes should currently produce a fail-closed
 unsupported-reconfiguration result. Do not list live replacement as passed
@@ -164,8 +195,11 @@ Keep the validation bundle useful without making it sensitive:
 ## Completion rule
 
 This document may be changed to an end-to-end pass only when the same
-reviewable run proves authorization, real TUN ownership and traffic,
-cross-process command/state/auth behavior, production engine login, persisted
-identity, peer traffic, protected outer sockets, DNS behavior, network
-transition, and explicit cleanup. The current evidence does not meet that
-rule.
+reviewable evidence set proves login without VPN authorization,
+`WantRunning=false` identity persistence, strict single-engine handoff,
+two-minute authorization timeout cleanup, clean `HostStopping` owner recovery,
+explicit-connect reauthentication, authorization, real TUN ownership and
+traffic, cross-process command/state/auth behavior, persisted identity
+recovery, peer traffic, protected VPN-role outer sockets, DNS behavior,
+network transition, Exit Node activation, and explicit cleanup. The current
+evidence does not meet that rule.

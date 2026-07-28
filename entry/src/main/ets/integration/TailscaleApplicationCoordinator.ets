@@ -4,7 +4,8 @@ import {
 } from '../auth/AuthBrowserLauncher';
 import {
   DEFAULT_TAILSCALE_CONTROL_URL,
-  LoginController
+  LoginController,
+  LoginRuntimeMode
 } from '../auth/LoginController';
 import {
   LocalApiClock,
@@ -35,6 +36,7 @@ import {
   ApplicationStateSnapshot,
   ApplicationStateStore,
   AsyncOperationContext,
+  AuthenticationState,
   EngineState,
   EngineStateSnapshot,
   ExitNodeCandidateSnapshot,
@@ -88,6 +90,11 @@ export enum ProductionLifecyclePhase {
   Stopping = 'Stopping',
   Stopped = 'Stopped',
   FailedClosed = 'FailedClosed'
+}
+
+export enum ProductionCoordinatorRole {
+  Authentication = 'Authentication',
+  Vpn = 'Vpn'
 }
 
 export enum ProductionCoordinatorResultCode {
@@ -262,6 +269,7 @@ EngineGenerationSource {
   private readonly stateStore: ApplicationStateStore;
   private readonly backend: TailscaleLocalApiClient;
   private readonly login: LoginController;
+  private readonly role: ProductionCoordinatorRole;
   private lifecycleTail: Promise<void> = Promise.resolve();
   private notificationTail: Promise<void> = Promise.resolve();
   private networkTail: Promise<void> = Promise.resolve();
@@ -313,12 +321,14 @@ EngineGenerationSource {
     networkFactory: ProductionNetworkMonitorFactory,
     browser: AuthBrowserLauncher,
     clock: LocalApiClock = new SystemLocalApiClock(),
-    stateStore?: ApplicationStateStore
+    stateStore?: ApplicationStateStore,
+    role: ProductionCoordinatorRole = ProductionCoordinatorRole.Vpn
   ) {
     this.engine = engine;
     this.vpnBroker = vpnBroker;
     this.secureStore = secureStore;
     this.clock = clock;
+    this.role = role;
     this.stateStore =
       stateStore ?? new ApplicationStateStore(clock.nowMs());
     const transport: NativeEngineLocalApiTransport =
@@ -328,7 +338,10 @@ EngineGenerationSource {
       this.backend,
       this.stateStore,
       browser,
-      clock);
+      clock,
+      role === ProductionCoordinatorRole.Authentication ?
+        LoginRuntimeMode.AuthenticationOnly :
+        LoginRuntimeMode.ExplicitConnect);
     this.networkMonitor = networkFactory.create(this);
   }
 
@@ -517,6 +530,7 @@ EngineGenerationSource {
             ProductionCoordinatorResultCode.InvalidState,
             'Tailnet disconnect requires an active login generation');
         }
+        this.login.requireExplicitConnection();
         if (!this.vpnBroker.authorizeExplicitDisconnect(
           this.generationValue)) {
           return this.recordRejected(
@@ -553,6 +567,11 @@ EngineGenerationSource {
   connectTailnet(): Promise<ProductionCoordinatorResult> {
     return this.serializeLifecycle(
       async (): Promise<ProductionCoordinatorResult> => {
+        if (this.role === ProductionCoordinatorRole.Authentication) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.InvalidState,
+            'VPN connection requires a completed authentication-engine handoff');
+        }
         if (!this.isReadyAndBound()) {
           return this.recordRejected(
             ProductionCoordinatorResultCode.InvalidState,
@@ -579,9 +598,11 @@ EngineGenerationSource {
             'Tailnet packet forwarding is already connected');
         }
         this.clearExitNodePreferenceTracking();
+        this.login.allowExplicitConnection();
         try {
           await this.backend.setWantRunning(true);
         } catch (error) {
+          this.login.requireExplicitConnection();
           return this.recordRejected(
             ProductionCoordinatorResultCode.ConnectFailed,
             'The backend did not accept the Tailnet connection request');
@@ -592,6 +613,63 @@ EngineGenerationSource {
           refreshed ?
             'Tailnet reconnection started with protected route attachment' :
             'Tailnet reconnection was accepted; operational confirmation is pending');
+      });
+  }
+
+  /**
+   * Makes encrypted identity state authoritative and then releases every
+   * authentication-process engine/platform callback before HarmonyOS is
+   * allowed to start the VPN extension. Identity bytes never cross IPC.
+   */
+  prepareVpnHandoff(): Promise<ProductionCoordinatorResult> {
+    return this.serializeLifecycle(
+      async (): Promise<ProductionCoordinatorResult> => {
+        if (this.role !== ProductionCoordinatorRole.Authentication) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.InvalidState,
+            'Only the authentication runtime can prepare a VPN handoff');
+        }
+        if (!this.isReadyAndBound()) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.InvalidState,
+            'VPN handoff requires a ready authenticated runtime');
+        }
+
+        let prefs: TailscalePrefsView;
+        let status: TailscaleStatusView;
+        let profiles: TailscaleProfileStatusView;
+        try {
+          prefs = await this.backend.prefs();
+          if (prefs.wantRunning) {
+            await this.backend.setWantRunning(false);
+          }
+          prefs = await this.backend.prefs();
+          status = await this.backend.status();
+          profiles = await this.backend.profileStatus();
+        } catch (error) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.ConnectFailed,
+            'Saved identity could not be verified before VPN handoff');
+        }
+        if (prefs.loggedOut ||
+          prefs.wantRunning ||
+          !status.haveNodeKey ||
+          profiles.current.id.length === 0) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.ConnectFailed,
+            'Sign in to a valid Tailscale profile before connecting the VPN');
+        }
+
+        const stopped: ProductionCoordinatorResult =
+          await this.stopInternal();
+        if (!stopped.accepted ||
+          this.lifecycleValue !== ProductionLifecyclePhase.Stopped) {
+          return this.recordRejected(
+            ProductionCoordinatorResultCode.CleanupFailed,
+            'Authentication engine cleanup did not complete before VPN handoff');
+        }
+        return ProductionCoordinatorResult.applied(
+          'Encrypted identity is saved and the authentication engine is released');
       });
   }
 
@@ -1282,7 +1360,10 @@ EngineGenerationSource {
       this.lifecycleValue === ProductionLifecyclePhase.FailedClosed ||
       this.failureTeardownRunning;
     let effectivePlatformPhase: PlatformVpnPhase = platform.phase;
-    if (coordinatorFailedClosed) {
+    if (this.role === ProductionCoordinatorRole.Authentication &&
+      !coordinatorFailedClosed) {
+      effectivePlatformPhase = PlatformVpnPhase.Unprepared;
+    } else if (coordinatorFailedClosed) {
       effectivePlatformPhase = PlatformVpnPhase.FailedClosed;
     } else if (this.lifecycleValue === ProductionLifecyclePhase.Stopping) {
       effectivePlatformPhase = PlatformVpnPhase.DisconnectPending;
@@ -1311,6 +1392,7 @@ EngineGenerationSource {
         break;
     }
     const authorizationGranted: boolean =
+      this.role === ProductionCoordinatorRole.Vpn &&
       platform.tunFd >= 0;
     const failClosed: boolean =
       coordinatorFailedClosed ||
@@ -1322,9 +1404,15 @@ EngineGenerationSource {
       current.vpnGeneration,
       authorizationGranted,
       coordinatorFailedClosed ? false : platform.engineTunAttached,
-      coordinatorFailedClosed ? false : platform.socketProtectionReady,
+      coordinatorFailedClosed ||
+        this.role === ProductionCoordinatorRole.Authentication ?
+        false : platform.socketProtectionReady,
       failClosed,
-      coordinatorFailedClosed ? this.detailValue : platform.detail,
+      coordinatorFailedClosed ?
+        this.detailValue :
+        (this.role === ProductionCoordinatorRole.Authentication ?
+          'Account authentication is ready; VPN is disconnected' :
+          platform.detail),
         undefined);
     let engine: EngineStateSnapshot | undefined = undefined;
     if (coordinatorFailedClosed) {
@@ -1371,6 +1459,7 @@ EngineGenerationSource {
         undefined);
     const fingerprint: string = [
       this.lifecycleValue,
+      this.role,
       platform.phase,
       platform.generation.toString(),
       platform.tunFd.toString(),
@@ -1650,6 +1739,19 @@ EngineGenerationSource {
             await this.login.handleNotification(
               payload,
               this.foregroundValue);
+          if (!handled &&
+            this.operationalContextCurrent(
+              generation,
+              applicationGeneration) &&
+            this.stateStore.snapshot().authentication.state ===
+              AuthenticationState.Error &&
+            this.role === ProductionCoordinatorRole.Vpn) {
+            await this.failClosedAfterPlatformFailure(
+              generation,
+              'Authentication notification failed before reauthentication ' +
+                'could continue safely');
+            return;
+          }
           if (handled &&
             this.operationalContextCurrent(
               generation,

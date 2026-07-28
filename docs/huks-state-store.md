@@ -3,10 +3,11 @@
 ## Evidence status
 
 The encrypted state-store implementation and ArkTS test sources are present
-and compile under the API 21 unit-test build. Hypium assertions did not execute
-in the recorded run. The current API 21 ARM64 target run proved that the
-application and OpenHarmony Go runtime could start, but it did not reach
-authentication or exercise HUKS state through a real Tailscale login.
+and compile under the recorded API 21 unit-test baseline. Hypium assertions did
+not execute in that run. The current API 21 ARM64 target evidence proved that
+the application and OpenHarmony Go runtime could start, but it did not execute
+the production UI authentication role or exercise HUKS state through a real
+Tailscale login.
 
 | Claim | Current evidence |
 | --- | --- |
@@ -17,8 +18,8 @@ authentication or exercise HUKS state through a real Tailscale login.
 | Lock-state, upgrade, and uninstall/reinstall behavior | Not target-verified |
 
 Do not use the host results as evidence that a target can persist a Tailscale
-identity. That gate remains open until a VPN-capable target can complete login
-and restart tests.
+identity. Login and restart persistence can now be tested before VPN
+authorization, but no such production target run has been recorded.
 
 ## Design
 
@@ -33,6 +34,14 @@ composition uses:
 - credential-encrypted HUKS storage;
 - private files below the application's `filesDir`; and
 - serialized operations so two callers cannot interleave a logical update.
+
+Serialization inside `HuksSecureStore` is process-local. Cross-process
+exclusion comes from the native
+`.tailscale-harmony-engine.lock`: it is opened relative to `filesDir` without
+following symlinks, validated as a single-link regular file, forced to `0600`,
+and held by an exclusive non-blocking `fcntl` write lock until engine destroy.
+The UI authentication coordinator must stop/destroy and release this lock
+before the VPN extension recovers the same encrypted identity.
 
 The master-key alias is versioned. If encrypted state exists but the matching
 HUKS key is missing, initialization fails closed. It does not generate a new
@@ -125,12 +134,17 @@ but its Hypium assertions were not executed in the recorded environment.
 
 Target acceptance still requires:
 
-1. Complete a real login on a VPN-capable API 21+ ARM64 target.
+1. Complete a real login in the UI authentication role on an API 21+ ARM64
+   target without requesting VPN permission.
 2. Confirm encrypted state exists without collecting its contents.
-3. Kill and relaunch the application and confirm the same node identity.
+3. Kill and relaunch the application and confirm the same node identity with
+   `WantRunning=false`.
 4. Reboot and repeat.
-5. Exercise the documented device-lock and application-upgrade cases.
-6. Verify that simulated missing/corrupt key material fails closed and that
+5. Select an Exit Node preference while disconnected and confirm it recovers.
+6. Exercise the authentication-to-extension lock handoff and confirm the VPN
+   role recovers the same identity without identity IPC.
+7. Exercise the documented device-lock and application-upgrade cases.
+8. Verify that simulated missing/corrupt key material fails closed and that
    only explicit reset creates a new identity.
 
 Record pass/fail markers and non-sensitive hashes or sizes only. Do not attach

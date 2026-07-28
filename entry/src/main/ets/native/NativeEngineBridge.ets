@@ -25,6 +25,12 @@ export enum EngineResultCode {
   SecureStoreError = 12
 }
 
+// Values are kept identical to ts_engine_role in the stable C ABI.
+export enum NativeEngineRuntimeRole {
+  Authentication = 1,
+  Vpn = 2
+}
+
 export interface EngineEvent {
   generation: number;
   type: EngineEventType;
@@ -109,8 +115,10 @@ export type PlatformRequestHandler = (request: PlatformRequest) => void;
  * handlers run on the ArkTS event loop and must call completePlatformRequest
  * without first awaiting another engine operation; the native side enforces a
  * finite timeout and cancels outstanding requests during teardown. The
- * intended startup order is register handlers, create, install the Harmony
- * protection context, setPlatformReady(true), then start.
+ * VPN startup order is register handlers, create, install the Harmony
+ * protection context, setPlatformReady(true), then start. Authentication
+ * registers only secure-store/event delivery and deliberately has no TUN,
+ * route, DNS, reconfiguration, or socket-protection callback.
  */
 export class NativeEngineBridge {
   /** Returns a detached copy suitable for either side of the native boundary. */
@@ -123,8 +131,11 @@ export class NativeEngineBridge {
     return copied;
   }
 
-  static create(stateDirectory: string): Promise<number> {
-    return nativeEngine.engineCreate(stateDirectory);
+  static create(
+    stateDirectory: string,
+    role: NativeEngineRuntimeRole = NativeEngineRuntimeRole.Vpn
+  ): Promise<number> {
+    return nativeEngine.engineCreate(stateDirectory, role);
   }
 
   static start(generation: number): Promise<void> {

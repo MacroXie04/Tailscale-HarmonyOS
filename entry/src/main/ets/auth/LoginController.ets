@@ -53,6 +53,12 @@ export const NON_SAAS_CONTROL_WARNING: string =
 
 const MAX_CONTROL_URL_LENGTH: number = 4096;
 
+export enum LoginRuntimeMode {
+  ConnectAfterAuthentication = 'ConnectAfterAuthentication',
+  ExplicitConnect = 'ExplicitConnect',
+  AuthenticationOnly = 'AuthenticationOnly'
+}
+
 export class ControlServerSelection {
   readonly controlUrl: string;
   readonly nonSaas: boolean;
@@ -108,7 +114,10 @@ export class LoginController {
   private readonly stateStore: ApplicationStateStore;
   private readonly browser: AuthBrowserLauncher;
   private readonly clock: LocalApiClock;
+  private readonly runtimeMode: LoginRuntimeMode;
+  private explicitConnectionAllowedValue: boolean;
   private activeOperation: AsyncOperationContext | undefined = undefined;
+  private activeOperationRevision: number = 0;
   private selectionValue: ControlServerSelection =
     new ControlServerSelection(
       DEFAULT_TAILSCALE_CONTROL_URL, false, '');
@@ -118,11 +127,19 @@ export class LoginController {
 
   constructor(backend: LoginBackend, stateStore: ApplicationStateStore,
     browser: AuthBrowserLauncher,
-    clock: LocalApiClock = new SystemLocalApiClock()) {
+    clock: LocalApiClock = new SystemLocalApiClock(),
+    runtimeMode: LoginRuntimeMode =
+      LoginRuntimeMode.ConnectAfterAuthentication) {
     this.backend = backend;
     this.stateStore = stateStore;
     this.browser = browser;
     this.clock = clock;
+    this.runtimeMode = runtimeMode;
+    // A recovered VPN extension may legitimately own an already-running
+    // profile. Starting any new interactive login revokes this allowance
+    // until the coordinator receives an explicit Connect action.
+    this.explicitConnectionAllowedValue =
+      runtimeMode === LoginRuntimeMode.ExplicitConnect;
   }
 
   snapshot(): ApplicationStateSnapshot {
@@ -138,8 +155,8 @@ export class LoginController {
     const prepared: boolean = await this.prepareBackend(
       controlUrl, allowDebugLocalHttp);
     if (!prepared ||
-      this.stateStore.snapshot().authentication.state ===
-        AuthenticationState.Running) {
+      this.isAuthenticatedState(
+        this.stateStore.snapshot().authentication.state)) {
       return prepared;
     }
     return this.beginInteractiveLogin(
@@ -177,7 +194,7 @@ export class LoginController {
 
     try {
       await this.backend.startBackend(
-        this.selectionValue.controlUrl, true);
+        this.selectionValue.controlUrl, this.shouldConnectAfterAuthentication());
       if (!this.isCurrentGeneration(operation.engineGeneration)) {
         return false;
       }
@@ -228,7 +245,7 @@ export class LoginController {
           'Recovering the saved Tailscale profile')),
       this.clock.nowMs());
     try {
-      const savedPrefs: TailscalePrefsView = await this.backend.prefs();
+      let savedPrefs: TailscalePrefsView = await this.backend.prefs();
       if (!this.isCurrentGeneration(operation.engineGeneration)) {
         return false;
       }
@@ -237,6 +254,13 @@ export class LoginController {
       await this.backend.resumeBackend();
       if (!this.isCurrentGeneration(operation.engineGeneration)) {
         return false;
+      }
+      if (this.shouldKeepRuntimeDisconnected() &&
+        savedPrefs.wantRunning) {
+        savedPrefs = await this.backend.setWantRunning(false);
+        if (!this.isCurrentGeneration(operation.engineGeneration)) {
+          return false;
+        }
       }
       const status: TailscaleStatusView = await this.backend.status();
       if (!this.rememberStatusAuthUrl(
@@ -262,6 +286,7 @@ export class LoginController {
   async beginInteractiveLogin(foreground: boolean,
     reauthentication: boolean = false,
     allowDebugLocalHttp: boolean = false): Promise<boolean> {
+    this.requireExplicitConnection();
     this.cancelActiveOperation();
     const operation: AsyncOperationContext =
       this.beginRegularOperation(
@@ -285,7 +310,8 @@ export class LoginController {
             'Waiting for an authentication URL')),
       this.clock.nowMs());
     try {
-      await this.backend.setWantRunning(true);
+      await this.backend.setWantRunning(
+        this.shouldConnectAfterAuthentication());
       if (!this.isActive(operation)) {
         return false;
       }
@@ -304,7 +330,15 @@ export class LoginController {
           operation.engineGeneration,
           allowDebugLocalHttp);
       }
-      const prefs: TailscalePrefsView = await this.backend.prefs();
+      let prefs: TailscalePrefsView = await this.backend.prefs();
+      if (this.shouldKeepRuntimeDisconnected() &&
+        status.haveNodeKey &&
+        prefs.wantRunning) {
+        // LocalBackend intentionally enables WantRunning when an interactive
+        // login completes. Explicit-connect owners must immediately persist
+        // the signed-in profile as paused before publishing success.
+        prefs = await this.backend.setWantRunning(false);
+      }
       const profiles: TailscaleProfileStatusView =
         await this.backend.profileStatus();
       if (!this.isActive(operation)) {
@@ -396,7 +430,7 @@ export class LoginController {
     if (!cancellation.accepted) {
       return false;
     }
-    this.activeOperation = undefined;
+    this.updateActiveOperation(undefined);
     this.pendingAuthUrl = '';
     this.browser.cancel();
     const cancelled: AuthenticationStateSnapshot =
@@ -441,6 +475,7 @@ export class LoginController {
   }
 
   async logout(): Promise<boolean> {
+    this.requireExplicitConnection();
     this.cancelActiveOperation();
     const operation: AsyncOperationContext =
       this.beginRegularOperation('logout');
@@ -493,7 +528,7 @@ export class LoginController {
             undefined, undefined, undefined, undefined),
           this.clock.nowMs());
       if (result.accepted) {
-        this.activeOperation = undefined;
+        this.updateActiveOperation(undefined);
       }
       return result.accepted;
     } catch (error) {
@@ -522,6 +557,7 @@ export class LoginController {
 
   async switchProfile(profileId: string,
     allowDebugLocalHttp: boolean = false): Promise<boolean> {
+    this.requireExplicitConnection();
     const startingGeneration: number =
       this.stateStore.snapshot().engineGeneration;
     let profileStatus: TailscaleProfileStatusView;
@@ -578,6 +614,12 @@ export class LoginController {
       await this.backend.switchProfile(profileId);
       if (!this.isActive(operation)) {
         return false;
+      }
+      if (this.shouldKeepRuntimeDisconnected()) {
+        await this.backend.setWantRunning(false);
+        if (!this.isActive(operation)) {
+          return false;
+        }
       }
       this.selectionValue = selectedControlServer;
       const status: TailscaleStatusView = await this.backend.status();
@@ -639,6 +681,18 @@ export class LoginController {
     if (notification.backendState === undefined) {
       return false;
     }
+    let authenticationPausePersisted: boolean = false;
+    if (notification.backendState === TailscaleBackendState.NeedsLogin ||
+      notification.backendState ===
+        TailscaleBackendState.NeedsMachineAuth) {
+      if (!await this.pauseRuntimeForAuthentication(
+        notification.generation,
+        'Reauthentication was blocked because the VPN pause could not be ' +
+          'persisted.')) {
+        return false;
+      }
+      authenticationPausePersisted = true;
+    }
     if (notification.backendState ===
       TailscaleBackendState.NeedsMachineAuth) {
       return this.applyAuthenticationEvent(
@@ -657,17 +711,34 @@ export class LoginController {
         undefined,
         this.pendingAuthUrl.length > 0);
     }
-    return this.refreshGeneration(notification.generation, false);
+    return this.refreshGeneration(
+      notification.generation, false, authenticationPausePersisted);
   }
 
   private async refreshGeneration(generation: number,
-    allowDebugLocalHttp: boolean): Promise<boolean> {
+    allowDebugLocalHttp: boolean,
+    authenticationPausePersisted: boolean = false): Promise<boolean> {
     if (!this.isCurrentGeneration(generation)) {
       return false;
     }
     try {
       const status: TailscaleStatusView = await this.backend.status();
-      const prefs: TailscalePrefsView = await this.backend.prefs();
+      if (!authenticationPausePersisted &&
+        LoginController.authenticationRequired(status) &&
+        !await this.pauseRuntimeForAuthentication(
+          generation,
+          'Authentication refresh was blocked because the VPN pause could ' +
+            'not be persisted.')) {
+        return false;
+      }
+      let prefs: TailscalePrefsView = await this.backend.prefs();
+      if (this.shouldKeepRuntimeDisconnected() &&
+        status.haveNodeKey &&
+        prefs.wantRunning) {
+        // Successful interactive login changes WantRunning to true upstream.
+        // Keep the login process disconnected until the explicit VPN handoff.
+        prefs = await this.backend.setWantRunning(false);
+      }
       const profiles: TailscaleProfileStatusView =
         await this.backend.profileStatus();
       if (!this.isCurrentGeneration(generation)) {
@@ -694,9 +765,25 @@ export class LoginController {
     if (!this.isCurrentGeneration(generation)) {
       return false;
     }
+    const hadActiveOperation: boolean =
+      this.activeOperation !== undefined;
     const activeRequestId: string =
       this.activeOperation === undefined ?
         '' : this.activeOperation.requestId;
+    const activeOperationRevision: number =
+      this.activeOperationRevision;
+    if (!await this.pauseRuntimeForAuthentication(
+      generation,
+      'The authentication page was blocked because the VPN pause could not ' +
+        'be persisted.')) {
+      return false;
+    }
+    if (!this.activeOperationMatches(
+      hadActiveOperation,
+      activeRequestId,
+      activeOperationRevision)) {
+      return false;
+    }
     try {
       AuthUrlPolicy.validate(
         candidate,
@@ -729,9 +816,10 @@ export class LoginController {
       if (!this.isCurrentGeneration(generation)) {
         return false;
       }
-      if (activeRequestId.length > 0 &&
-        (this.activeOperation === undefined ||
-          this.activeOperation.requestId !== activeRequestId)) {
+      if (!this.activeOperationMatches(
+        hadActiveOperation,
+        activeRequestId,
+        activeOperationRevision)) {
         return false;
       }
       return this.applyAuthenticationEvent(
@@ -743,9 +831,10 @@ export class LoginController {
         true);
     } catch (error) {
       if (!this.isCurrentGeneration(generation) ||
-        (activeRequestId.length > 0 &&
-          (this.activeOperation === undefined ||
-            this.activeOperation.requestId !== activeRequestId))) {
+        !this.activeOperationMatches(
+          hadActiveOperation,
+          activeRequestId,
+          activeOperationRevision)) {
         return false;
       }
       const browserError: StructuredError =
@@ -807,12 +896,17 @@ export class LoginController {
     } else {
       switch (status.backendState) {
         case TailscaleBackendState.Running:
-          authenticationState = this.networkAvailable ?
-            AuthenticationState.Running :
-            AuthenticationState.Connecting;
-          authenticationDetail = this.networkAvailable ?
-            'Authenticated and running' :
-            'Network unavailable; the saved identity is preserved';
+          if (!prefs.wantRunning && status.haveNodeKey) {
+            authenticationState = AuthenticationState.SignedIn;
+            authenticationDetail = 'Signed in; VPN disconnected';
+          } else {
+            authenticationState = this.networkAvailable ?
+              AuthenticationState.Running :
+              AuthenticationState.Connecting;
+            authenticationDetail = this.networkAvailable ?
+              'Authenticated and running' :
+              'Network unavailable; the saved identity is preserved';
+          }
           break;
         case TailscaleBackendState.NeedsMachineAuth:
           authenticationState =
@@ -848,12 +942,17 @@ export class LoginController {
             'Connecting to the Tailscale coordination service';
           break;
         case TailscaleBackendState.Stopped:
-          authenticationState = status.haveNodeKey ?
-            AuthenticationState.Connecting :
-            AuthenticationState.SignedOut;
-          authenticationDetail = status.haveNodeKey ?
-            'The saved profile is stopped' :
-            'Sign in is required';
+          if (status.haveNodeKey && !prefs.wantRunning) {
+            authenticationState = AuthenticationState.SignedIn;
+            authenticationDetail = 'Signed in; VPN disconnected';
+          } else {
+            authenticationState = status.haveNodeKey ?
+              AuthenticationState.Connecting :
+              AuthenticationState.SignedOut;
+            authenticationDetail = status.haveNodeKey ?
+              'The saved profile is stopped' :
+              'Sign in is required';
+          }
           break;
         case TailscaleBackendState.InUseOtherUser:
           authenticationState = AuthenticationState.Error;
@@ -912,14 +1011,14 @@ export class LoginController {
       result = this.stateStore.completeOperation(
         operation, patch, this.clock.nowMs());
       if (result.accepted) {
-        this.activeOperation = undefined;
+        this.updateActiveOperation(undefined);
       }
     } else if (operation !== undefined && this.isActive(operation)) {
-      if (authenticationState === AuthenticationState.Running) {
+      if (this.isAuthenticatedState(authenticationState)) {
         result = this.stateStore.completeOperation(
           operation, patch, this.clock.nowMs());
         if (result.accepted) {
-          this.activeOperation = undefined;
+          this.updateActiveOperation(undefined);
         }
       } else {
         result = this.stateStore.applyOperationProgress(
@@ -933,7 +1032,7 @@ export class LoginController {
         patch);
     }
     if (result.accepted &&
-      authenticationState === AuthenticationState.Running) {
+      this.isAuthenticatedState(authenticationState)) {
       this.pendingAuthUrl = '';
       this.browser.cancel();
     }
@@ -1055,7 +1154,7 @@ export class LoginController {
             detail)),
         this.clock.nowMs());
     if (result.accepted) {
-      this.activeOperation = undefined;
+      this.updateActiveOperation(undefined);
     }
     return false;
   }
@@ -1076,7 +1175,7 @@ export class LoginController {
             'The authentication operation failed')),
         this.clock.nowMs());
     if (result.accepted) {
-      this.activeOperation = undefined;
+      this.updateActiveOperation(undefined);
     }
     return false;
   }
@@ -1106,6 +1205,84 @@ export class LoginController {
       this.clock.nowMs());
   }
 
+  private shouldConnectAfterAuthentication(): boolean {
+    return this.runtimeMode ===
+      LoginRuntimeMode.ConnectAfterAuthentication;
+  }
+
+  private static authenticationRequired(
+    status: TailscaleStatusView
+  ): boolean {
+    return status.backendState === TailscaleBackendState.NeedsLogin ||
+      status.backendState === TailscaleBackendState.NeedsMachineAuth ||
+      status.authUrl.length > 0;
+  }
+
+  private async pauseRuntimeForAuthentication(
+    generation: number, diagnostic: string): Promise<boolean> {
+    if (this.runtimeMode ===
+      LoginRuntimeMode.ConnectAfterAuthentication) {
+      return true;
+    }
+    const hadActiveOperation: boolean =
+      this.activeOperation !== undefined;
+    const activeRequestId: string =
+      this.activeOperation === undefined ?
+        '' : this.activeOperation.requestId;
+    const activeOperationRevision: number =
+      this.activeOperationRevision;
+    this.requireExplicitConnection();
+    try {
+      const paused: TailscalePrefsView =
+        await this.backend.setWantRunning(false);
+      if (paused.wantRunning) {
+        throw new Error(
+          'the backend did not persist WantRunning=false');
+      }
+    } catch (error) {
+      if (!this.isCurrentGeneration(generation) ||
+        !this.activeOperationMatches(
+          hadActiveOperation,
+          activeRequestId,
+          activeOperationRevision)) {
+        return false;
+      }
+      this.failCurrentGeneration(
+        error as Error,
+        ErrorCategory.ControlPlane,
+        diagnostic);
+      return false;
+    }
+    return this.isCurrentGeneration(generation) &&
+      this.activeOperationMatches(
+        hadActiveOperation,
+        activeRequestId,
+        activeOperationRevision);
+  }
+
+  allowExplicitConnection(): void {
+    if (this.runtimeMode === LoginRuntimeMode.ExplicitConnect) {
+      this.explicitConnectionAllowedValue = true;
+    }
+  }
+
+  requireExplicitConnection(): void {
+    if (this.runtimeMode === LoginRuntimeMode.ExplicitConnect) {
+      this.explicitConnectionAllowedValue = false;
+    }
+  }
+
+  private shouldKeepRuntimeDisconnected(): boolean {
+    return this.runtimeMode === LoginRuntimeMode.AuthenticationOnly ||
+      (this.runtimeMode === LoginRuntimeMode.ExplicitConnect &&
+        !this.explicitConnectionAllowedValue);
+  }
+
+  private isAuthenticatedState(state: AuthenticationState): boolean {
+    return state === AuthenticationState.SignedIn ||
+      state === AuthenticationState.Running;
+  }
+
   private beginEngineOperation(prefix: string): AsyncOperationContext {
     this.requestSequence++;
     const operation: AsyncOperationContext =
@@ -1113,7 +1290,7 @@ export class LoginController {
         prefix + '-' + this.requestSequence.toString(),
         this.clock.nowMs(),
         ErrorOrigin.ArkTS);
-    this.activeOperation = operation;
+    this.updateActiveOperation(operation);
     return operation;
   }
 
@@ -1124,7 +1301,7 @@ export class LoginController {
         prefix + '-' + this.requestSequence.toString(),
         this.clock.nowMs(),
         ErrorOrigin.ArkTS);
-    this.activeOperation = operation;
+    this.updateActiveOperation(operation);
     return operation;
   }
 
@@ -1134,7 +1311,7 @@ export class LoginController {
         this.activeOperation,
         this.clock.nowMs(),
         ErrorOrigin.ArkTS);
-      this.activeOperation = undefined;
+      this.updateActiveOperation(undefined);
     }
   }
 
@@ -1158,6 +1335,31 @@ export class LoginController {
     return this.activeOperation !== undefined &&
       this.activeOperation.requestId === operation.requestId &&
       this.isCurrentGeneration(operation.engineGeneration);
+  }
+
+  private activeOperationMatches(
+    hadActiveOperation: boolean,
+    requestId: string,
+    revision: number
+  ): boolean {
+    if (revision !== this.activeOperationRevision) {
+      return false;
+    }
+    if (!hadActiveOperation) {
+      return this.activeOperation === undefined;
+    }
+    return this.activeOperation !== undefined &&
+      this.activeOperation.requestId === requestId;
+  }
+
+  private updateActiveOperation(
+    operation: AsyncOperationContext | undefined
+  ): void {
+    if (this.activeOperation === operation) {
+      return;
+    }
+    this.activeOperation = operation;
+    this.activeOperationRevision += 1;
   }
 
   private applyProfileControlServer(

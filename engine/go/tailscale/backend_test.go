@@ -40,7 +40,7 @@ func TestRealBackendLifecycleLocalAPIAndWatcher(t *testing.T) {
 		return strings.Contains(detail, "operation not permitted") ||
 			strings.Contains(detail, "permission denied")
 	}
-	state, err := newEngineState(callbacks, "")
+	state, err := newEngineState(callbacks, "", engineRoleVPN)
 	if err != nil {
 		if hostSocketDenied(err.Error()) {
 			t.Skipf("host sandbox forbids the UDP socket required by magicsock: %v", err)

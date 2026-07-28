@@ -90,10 +90,50 @@ func ts_engine_create_go(
 	callbacks *C.ts_platform_callbacks,
 	stateDirectory *C.char,
 	outEngine **C.ts_engine,
+) C.ts_result {
+	return createEngine(
+		callbacks,
+		stateDirectory,
+		engineRoleVPN,
+		outEngine,
+	)
+}
+
+//export ts_engine_create_v2_go
+func ts_engine_create_v2_go(
+	callbacks *C.ts_platform_callbacks,
+	stateDirectory *C.char,
+	role C.ts_engine_role,
+	outEngine **C.ts_engine,
+) C.ts_result {
+	return createEngine(
+		callbacks,
+		stateDirectory,
+		engineRuntimeRole(role),
+		outEngine,
+	)
+}
+
+func createEngine(
+	callbacks *C.ts_platform_callbacks,
+	stateDirectory *C.char,
+	role engineRuntimeRole,
+	outEngine **C.ts_engine,
 ) (result C.ts_result) {
 	result = C.ts_result(resultSystemError)
+	var state *engineState
+	var registeredID uint64
+	var callbackCopy *platformCallbacks
 	defer func() {
 		if panicValue := recover(); panicValue != nil {
+			if registeredID != 0 {
+				unregisterEngine(registeredID)
+			}
+			if state != nil {
+				_ = state.destroy()
+			} else if callbackCopy != nil {
+				callbackCopy.close()
+			}
 			if outEngine != nil {
 				*outEngine = nil
 			}
@@ -104,6 +144,9 @@ func ts_engine_create_go(
 		return C.ts_result(resultInvalidArgument)
 	}
 	*outEngine = nil
+	if !validEngineRuntimeRole(role) {
+		return C.ts_result(resultInvalidArgument)
+	}
 
 	directory := ""
 	if stateDirectory != nil {
@@ -114,23 +157,33 @@ func ts_engine_create_go(
 			return C.ts_result(directoryResult)
 		}
 	}
-	callbackCopy, callbackResult := clonePlatformCallbacks(callbacks)
+	var callbackResult int32
+	callbackCopy, callbackResult = clonePlatformCallbacks(callbacks)
 	if callbackResult != resultOK {
 		return C.ts_result(callbackResult)
 	}
-	state, err := newEngineState(callbackCopy, directory)
+	var err error
+	state, err = newEngineState(callbackCopy, directory, role)
 	if err != nil {
 		callbackCopy.close()
+		callbackCopy = nil
 		return C.ts_result(resultForError(err))
 	}
 	id := registerEngine(state)
+	registeredID = id
 	handle := C.ts_harmony_handle_alloc(C.uint64_t(id))
 	if handle == nil {
 		unregisterEngine(id)
-		callbackCopy.close()
+		registeredID = 0
+		_ = state.destroy()
+		state = nil
+		callbackCopy = nil
 		return C.ts_result(resultOutOfMemory)
 	}
 	*outEngine = handle
+	registeredID = 0
+	state = nil
+	callbackCopy = nil
 	return C.ts_result(resultOK)
 }
 

@@ -45,8 +45,8 @@ export struct ProductionClientPage {
         this.loadProfilesWhenNeeded();
       });
     this.runtime = ProductionRuntime.snapshot();
-    // Restart recovery is intentional. On a first install this reaches a
-    // signed-out state; on an existing install it resumes the saved profile.
+    // Account recovery never requests VPN authorization. A live extension is
+    // reused when present; otherwise a login-only engine restores HUKS state.
     ProductionRuntime.ensureStartedAndRecovered().then(
       (result: ProductionCoordinatorResult): void => {
         this.applyResult(result);
@@ -55,7 +55,7 @@ export struct ProductionClientPage {
       (): void => {
         this.actionFailed = true;
         this.actionDetail =
-          'HarmonyOS could not start the VPN extension';
+          'Tailscale account state could not be recovered';
       });
   }
 
@@ -104,6 +104,7 @@ export struct ProductionClientPage {
   private authenticationInProgress(): boolean {
     const state: AuthenticationState = this.authenticationState();
     return state !== AuthenticationState.SignedOut &&
+      state !== AuthenticationState.SignedIn &&
       state !== AuthenticationState.Running &&
       state !== AuthenticationState.Cancelled &&
       state !== AuthenticationState.Error;
@@ -185,7 +186,7 @@ export struct ProductionClientPage {
       case ProductionRuntimePhase.Ready:
         return this.isConnected() ?
           'Connected' :
-          (this.hasSavedIdentity() ? 'Tailnet Paused' : 'Engine Ready');
+          (this.hasSavedIdentity() ? 'Signed in' : 'Ready to sign in');
       case ProductionRuntimePhase.RequestingAuthorization:
         return 'VPN Authorization Required';
       case ProductionRuntimePhase.Initializing:
@@ -371,7 +372,7 @@ export struct ProductionClientPage {
             .layoutWeight(1)
             Text(this.isConnected() ?
               'ACTIVE' :
-              (this.hasSavedIdentity() ? 'PAUSED' : this.runtime.phase))
+              (this.hasSavedIdentity() ? 'SIGNED IN' : this.runtime.phase))
               .fontSize(12)
               .fontWeight(FontWeight.Bold)
               .fontColor(this.isConnected() ?
@@ -397,7 +398,7 @@ export struct ProductionClientPage {
         if (!this.hasSavedIdentity()) {
           Column({ space: 12 }) {
             Text(this.authenticationInProgress() ?
-              'Finish signing in' : 'Connect to a tailnet')
+              'Finish signing in' : 'Sign in to Tailscale')
               .fontSize(19)
               .fontWeight(FontWeight.Bold)
               .fontColor($r('app.color.primary_text'))
@@ -417,10 +418,16 @@ export struct ProductionClientPage {
               .backgroundColor($r('app.color.accent'))
               .fontColor($r('app.color.surface'))
               .accessibilityText(
-                'Start the VPN extension and sign in with Tailscale')
+                'Open the browser and sign in with Tailscale')
               .onClick(() => {
                 this.signIn();
               })
+            Text(
+              'Signing in opens your browser. HarmonyOS asks for VPN ' +
+              'permission only after you choose Connect.')
+              .fontSize(12)
+              .fontColor($r('app.color.secondary_text'))
+              .width('100%')
             Row() {
               Text('Custom control server')
                 .fontSize(14)
@@ -890,7 +897,7 @@ export struct ProductionClientPage {
               })
               .accessibilityText(this.isConnected() ?
                 'Disconnect packet forwarding and restore normal networking' :
-                'Reconnect protected Tailnet packet forwarding')
+                'Request VPN access and connect protected Tailnet packet forwarding')
               .onClick(() => {
                 if (this.isConnected()) {
                   this.disconnect();
@@ -953,6 +960,10 @@ export struct ProductionClientPage {
             Divider()
               .color($r('app.color.divider'))
             Text('Runtime: ' + this.runtime.phase)
+              .fontSize(13)
+              .fontColor($r('app.color.secondary_text'))
+              .width('100%')
+            Text('Engine owner: ' + this.runtime.owner)
               .fontSize(13)
               .fontColor($r('app.color.secondary_text'))
               .width('100%')

@@ -69,6 +69,8 @@ void ts_harmony_emit_state_changed(
     size_t json_length);
 
 int ts_harmony_dup_cloexec(int fd);
+int ts_harmony_engine_lock_acquire(const char *state_directory);
+void ts_harmony_engine_lock_release(int lock_fd);
 const char *ts_harmony_result_string(ts_result result);
 
 #ifdef __cplusplus

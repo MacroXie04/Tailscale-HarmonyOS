@@ -5,6 +5,7 @@
     ts_engine_build_version;
     ts_result_string;
     ts_engine_create;
+    ts_engine_create_v2;
     ts_engine_start;
     ts_engine_set_platform_ready;
     ts_engine_set_tun_fd;

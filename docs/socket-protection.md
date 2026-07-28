@@ -7,14 +7,20 @@ traffic must be protected with `VpnConnection.protect(fd)` before connect or
 first send. An unavailable, stale, or failed protection callback is fatal. It
 must never be ignored or converted into a best-effort warning.
 
+This invariant applies to the `VPN` role. The earlier `Authentication` role
+exists only while this application owns no VPN; it uses the physical network
+directly and never invokes the protect callback. That role also has no
+TUN/router/DNS data path and must be destroyed before VPN authorization.
+
 This prevents the encrypted transport, control, DERP, discovery, and bootstrap
 traffic from being routed back into the VPN TUN.
 
 The implementation is present. Executed Go tests cover the process-global
 hook; ArkTS broker failure test sources compile but their Hypium assertions did
 not execute. Target callbacks were not observed because the current emulator
-did not authorize the VPN extension or reach a real engine login. Mandatory
-protection is therefore not yet target-proven.
+did not authorize the VPN extension. Mandatory VPN-role protection is
+therefore not yet target-proven; the authentication role has also not run on
+target.
 
 ## Hook path
 
@@ -29,7 +35,8 @@ does two important things:
 - it invokes the registered protection callback through `RawConn.Control`
   before the socket is used.
 
-Callback errors are returned to the socket creator. The path is:
+In the VPN role, callback errors are returned to the socket creator. The path
+is:
 
 `Tailscale netns` -> Go platform callback -> C ABI -> native bridge -> ArkTS
 broker -> `VpnConnection.protect(fd)`.
@@ -37,9 +44,14 @@ broker -> `VpnConnection.protect(fd)`.
 The callback receives only the descriptor and a connection generation. It
 does not need packet contents, keys, destinations, or auth tokens.
 
+In the authentication role the same process-global hook explicitly permits
+the physical socket without crossing C/ArkTS `protect`. The auth-only ArkTS
+provider rejects any unexpected protect request, making accidental VPN
+callback use a fail-closed role violation.
+
 ## Startup ordering
 
-The session must not start networking before protection is usable. The
+The VPN session must not start networking before protection is usable. Its
 coordinator order is:
 
 1. Verify secure-state availability.
@@ -54,8 +66,10 @@ The initial `VpnConnection` exists before it has a TUN solely so
 control or discovery socket to escape unprotected.
 
 The hook is process-global in Tailscale. The bridge therefore allows exactly
-one live engine owner. A second engine cannot replace the callback while the
-first engine is using it, and teardown releases ownership.
+one live engine owner per process, and the app-private `0600` exclusive
+`fcntl` lock extends that exclusion across the UI and extension processes. A
+second engine cannot replace the callback or access the same state while the
+first engine is alive.
 
 ## Broker validation
 

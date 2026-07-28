@@ -10,6 +10,9 @@ import {
   TailscaleLoginProfileView
 } from '../backend/LocalApiModels';
 import {
+  HarmonyAuthenticationFactory
+} from '../integration/HarmonyAuthenticationFactory';
+import {
   HarmonyProductionFactory
 } from '../integration/HarmonyProductionFactory';
 import {
@@ -33,18 +36,31 @@ import {
   ProductionIpcUiClient
 } from './ProductionIpcBridge';
 import {
+  ProductionExtensionLifecycleGate,
   ProductionExtensionEpochGate,
-  ProductionHostObservationGate
+  ProductionHostLifecycleGate,
+  ProductionHostObservationGate,
+  ProductionHostStopObservation
 } from './ProductionRuntimeGates';
 
 const APP_BUNDLE_NAME: string =
   'com.macroxie04.tailscaleharmonyos';
 const APP_MODULE_NAME: string = 'entry';
 const VPN_EXTENSION_NAME: string = 'TailVpnExtensionAbility';
-const COORDINATOR_ATTACH_TIMEOUT_MS: number = 10000;
+const COORDINATOR_ATTACH_TIMEOUT_MS: number = 30000;
 const EXTENSION_CONTROL_TIMEOUT_MS: number = 15000;
 const HOST_DISCOVERY_TIMEOUT_MS: number = 2000;
 const INTERACTIVE_LOGIN_TIMEOUT_MS: number = 10 * 60 * 1000;
+const VPN_AUTHORIZATION_TIMEOUT_MS: number = 2 * 60 * 1000;
+const EXTENSION_TEARDOWN_TIMEOUT_MS: number = 15000;
+const AUTHENTICATION_RESTORE_ATTEMPTS: number = 3;
+const AUTHENTICATION_RESTORE_RETRY_MS: number = 250;
+
+enum BoundedVoidOutcome {
+  Resolved = 'Resolved',
+  Rejected = 'Rejected',
+  TimedOut = 'TimedOut'
+}
 
 export enum ProductionRuntimePhase {
   Inactive = 'Inactive',
@@ -55,10 +71,17 @@ export enum ProductionRuntimePhase {
   Error = 'Error'
 }
 
+export enum ProductionRuntimeOwner {
+  None = 'None',
+  Authentication = 'Authentication',
+  VpnExtension = 'VpnExtension'
+}
+
 export class ProductionRuntimeSnapshot {
   readonly revision: number;
   readonly phase: ProductionRuntimePhase;
   readonly foreground: boolean;
+  readonly owner: ProductionRuntimeOwner;
   readonly detail: string;
   readonly truncated: boolean;
   readonly coordinator: ProductionApplicationSnapshot | undefined;
@@ -67,6 +90,7 @@ export class ProductionRuntimeSnapshot {
     revision: number,
     phase: ProductionRuntimePhase,
     foreground: boolean,
+    owner: ProductionRuntimeOwner,
     detail: string,
     truncated: boolean,
     coordinator: ProductionApplicationSnapshot | undefined
@@ -74,6 +98,7 @@ export class ProductionRuntimeSnapshot {
     this.revision = revision;
     this.phase = phase;
     this.foreground = foreground;
+    this.owner = owner;
     this.detail = detail;
     this.truncated = truncated;
     this.coordinator = coordinator;
@@ -112,10 +137,10 @@ implements ProductionIpcCommandHandler {
 /**
  * Cross-process application/runtime integration.
  *
- * HarmonyOS runs VpnExtensionAbility in an extension process. The extension
- * process is the only owner of TailscaleApplicationCoordinator, the native
- * engine, HUKS state, VpnConnection, and LocalAPI. The UI process owns only a
- * bundle-restricted CommonEvent client and immutable decoded snapshots.
+ * Account authentication runs in the UI process without a TUN. VPN packet
+ * forwarding runs only in VpnExtensionAbility. A native state-directory lock
+ * and the handoff sequence ensure that only one process can own LocalBackend
+ * and HUKS callbacks at a time.
  */
 export class ProductionRuntime {
   // Extension-process state. These statics are never used as a UI handoff.
@@ -126,6 +151,9 @@ export class ProductionRuntime {
   private static readonly extensionEpochGate:
     ProductionExtensionEpochGate =
       new ProductionExtensionEpochGate();
+  private static readonly extensionLifecycleGate:
+    ProductionExtensionLifecycleGate =
+      new ProductionExtensionLifecycleGate();
 
   // UI-process state. VpnExtensionAbility cannot observe these statics.
   private static uiClientValue:
@@ -138,6 +166,22 @@ export class ProductionRuntime {
   private static readonly hostObservationGate:
     ProductionHostObservationGate =
       new ProductionHostObservationGate();
+  private static authenticationCoordinatorValue:
+    TailscaleApplicationCoordinator | undefined = undefined;
+  private static authenticationRetiringCoordinatorValue:
+    TailscaleApplicationCoordinator | undefined = undefined;
+  private static authenticationEpochValue: number = 0;
+  private static authenticationStartPromise:
+    Promise<ProductionCoordinatorResult> | undefined = undefined;
+  private static authenticationStopPromise:
+    Promise<ProductionCoordinatorResult> | undefined = undefined;
+  private static connectPromise:
+    Promise<ProductionCoordinatorResult> | undefined = undefined;
+  private static connectEpochValue: number = 0;
+  private static readonly hostLifecycleGate:
+    ProductionHostLifecycleGate =
+      new ProductionHostLifecycleGate();
+  private static suppressHostStopRecoveryValue: boolean = false;
 
   private static coordinatorSnapshotValue:
     ProductionApplicationSnapshot | undefined = undefined;
@@ -146,18 +190,18 @@ export class ProductionRuntime {
   private static phaseValue: ProductionRuntimePhase =
     ProductionRuntimePhase.Inactive;
   private static foregroundValue: boolean = false;
+  private static ownerValue: ProductionRuntimeOwner =
+    ProductionRuntimeOwner.None;
   private static detailValue: string =
     'The production VPN extension is stopped';
   private static truncatedValue: boolean = false;
   private static revisionValue: number = 0;
-  private static startPromise:
-    Promise<ProductionCoordinatorResult> | undefined = undefined;
-
   static snapshot(): ProductionRuntimeSnapshot {
     return new ProductionRuntimeSnapshot(
       ProductionRuntime.revisionValue,
       ProductionRuntime.phaseValue,
       ProductionRuntime.foregroundValue,
+      ProductionRuntime.ownerValue,
       ProductionRuntime.detailValue,
       ProductionRuntime.truncatedValue,
       ProductionRuntime.coordinatorSnapshotValue);
@@ -173,9 +217,8 @@ export class ProductionRuntime {
   static attachUiContext(context: common.UIAbilityContext): void {
     ProductionRuntime.uiContextValue = context;
     ProductionRuntime.ensureUiClient().catch((): void => {
-      ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
       ProductionRuntime.detailValue =
-        'The secure VPN extension control channel is unavailable';
+        'Account sign-in is available; VPN extension discovery is unavailable';
       ProductionRuntime.touch();
     });
     ProductionRuntime.touch();
@@ -187,6 +230,26 @@ export class ProductionRuntime {
     }
     ProductionRuntime.uiContextValue = undefined;
     ProductionRuntime.foregroundValue = false;
+    ProductionRuntime.authenticationEpochValue += 1;
+    const authentication:
+      TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationCoordinatorValue;
+    ProductionRuntime.authenticationCoordinatorValue = undefined;
+    ProductionRuntime.authenticationStartPromise = undefined;
+    if (authentication !== undefined) {
+      authentication.setSnapshotListener(undefined);
+      const stopOperation: Promise<ProductionCoordinatorResult> =
+        ProductionRuntime.retireAuthenticationCoordinator(authentication);
+      stopOperation.catch((): void => {
+      });
+    }
+    if (!ProductionRuntime.hostObservedValue) {
+      ProductionRuntime.ownerValue = ProductionRuntimeOwner.None;
+      ProductionRuntime.coordinatorSnapshotValue = undefined;
+      ProductionRuntime.phaseValue = ProductionRuntimePhase.Inactive;
+      ProductionRuntime.detailValue =
+        'The account authentication runtime is stopped';
+    }
     const client: ProductionIpcUiClient | undefined =
       ProductionRuntime.uiClientValue;
     ProductionRuntime.uiClientValue = undefined;
@@ -202,20 +265,28 @@ export class ProductionRuntime {
 
   static setForeground(foreground: boolean): void {
     ProductionRuntime.foregroundValue = foreground;
+    const authentication:
+      TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationCoordinatorValue;
+    if (authentication !== undefined) {
+      authentication.setForeground(foreground);
+    }
     ProductionRuntime.touch();
     if (ProductionRuntime.uiContextValue === undefined) {
       // Extension-process foreground state arrives only through IPC.
       return;
     }
-    ProductionRuntime.requestResult(
-      ProductionIpcCommandAction.SetForeground,
-      '',
-      '',
-      '',
-      false,
-      foreground,
-      EXTENSION_CONTROL_TIMEOUT_MS).catch((): void => {
-    });
+    if (ProductionRuntime.hostObservedValue) {
+      ProductionRuntime.requestResult(
+        ProductionIpcCommandAction.SetForeground,
+        '',
+        '',
+        '',
+        false,
+        foreground,
+        EXTENSION_CONTROL_TIMEOUT_MS).catch((): void => {
+      });
+    }
   }
 
   static isForeground(): boolean {
@@ -234,7 +305,11 @@ export class ProductionRuntime {
   static extensionCreated(
     context: vpnExtension.VpnExtensionContext
   ): Promise<ProductionCoordinatorResult> {
-    return ProductionRuntime.createExtensionRuntime(context);
+    return ProductionRuntime.extensionLifecycleGate.run(
+      (): Promise<ProductionCoordinatorResult> => {
+        return ProductionRuntime.prepareAndCreateExtensionRuntime(
+          context);
+      });
   }
 
   /**
@@ -242,20 +317,23 @@ export class ProductionRuntime {
    * sends StopExtension and waits for coordinator cleanup, so this path is
    * idempotent. System-driven teardown still performs the same bounded stop.
    */
-  static async extensionDestroyed(): Promise<ProductionCoordinatorResult> {
+  static extensionDestroyed(): Promise<ProductionCoordinatorResult> {
+    // Invalidate in-flight startup synchronously. The serialized destroy still
+    // waits for that cancelled startup to finish its own bounded cleanup before
+    // any later extensionCreated operation may acquire the state lock.
+    ProductionRuntime.extensionEpochGate.cancel();
+    return ProductionRuntime.extensionLifecycleGate.run(
+      (): Promise<ProductionCoordinatorResult> => {
+        return ProductionRuntime.destroyExtensionRuntime();
+      });
+  }
+
+  private static async destroyExtensionRuntime():
+    Promise<ProductionCoordinatorResult> {
     const coordinator: TailscaleApplicationCoordinator | undefined =
       ProductionRuntime.coordinatorValue;
     const host: ProductionIpcExtensionHost | undefined =
       ProductionRuntime.extensionHostValue;
-    // Invalidate startup before the first await. This also cancels a startup
-    // still awaiting host.start() that has not published either global yet.
-    ProductionRuntime.extensionEpochGate.cancel();
-    if (ProductionRuntime.coordinatorValue === coordinator) {
-      ProductionRuntime.coordinatorValue = undefined;
-    }
-    if (ProductionRuntime.extensionHostValue === host) {
-      ProductionRuntime.extensionHostValue = undefined;
-    }
     let result: ProductionCoordinatorResult =
       ProductionCoordinatorResult.noChange(
         'The production VPN extension is already stopped');
@@ -269,13 +347,39 @@ export class ProductionRuntime {
       }
       coordinator.setSnapshotListener(undefined);
     }
+    let hostStopped: boolean = true;
     if (host !== undefined) {
       try {
         await host.publishHostStopping(
           coordinator?.snapshot());
       } catch (error) {
       }
-      await host.stop();
+      try {
+        await host.stop();
+      } catch (error) {
+        hostStopped = false;
+      }
+    }
+    const coordinatorStopped: boolean =
+      coordinator === undefined ||
+      (result.accepted &&
+        coordinator.snapshot().lifecycle ===
+          ProductionLifecyclePhase.Stopped);
+    if (!coordinatorStopped || !hostStopped) {
+      // Retain the exact coordinator/host pair so a later serialized create
+      // retries teardown instead of acquiring the native state lock while the
+      // previous engine may still own it.
+      return ProductionCoordinatorResult.rejected(
+        ProductionCoordinatorResultCode.CleanupFailed,
+        !coordinatorStopped ?
+          'The previous production coordinator remains fail closed; a new engine was not created' :
+          'The previous extension host cleanup is incomplete; a new engine was not created');
+    }
+    if (ProductionRuntime.coordinatorValue === coordinator) {
+      ProductionRuntime.coordinatorValue = undefined;
+    }
+    if (ProductionRuntime.extensionHostValue === host) {
+      ProductionRuntime.extensionHostValue = undefined;
     }
     return result;
   }
@@ -286,27 +390,67 @@ export class ProductionRuntime {
     if (ProductionRuntime.hostObservedValue &&
       snapshot !== undefined &&
       snapshot.lifecycle === ProductionLifecyclePhase.Ready) {
+      ProductionRuntime.ownerValue =
+        ProductionRuntimeOwner.VpnExtension;
       return Promise.resolve(
         ProductionCoordinatorResult.noChange(
           'The production Tailscale engine is already ready'));
     }
+    if (ProductionRuntime.hostLifecycleGate.recoveryQuarantined()) {
+      return Promise.resolve(
+        ProductionRuntime.rejectAuthenticationRecovery(
+          'VPN extension cleanup is unresolved; account recovery remains quarantined'));
+    }
+    const authentication:
+      TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationCoordinatorValue;
+    if (authentication !== undefined &&
+      authentication.snapshot().lifecycle ===
+        ProductionLifecyclePhase.Ready) {
+      ProductionRuntime.ownerValue =
+        ProductionRuntimeOwner.Authentication;
+      const authenticationSnapshot: ProductionApplicationSnapshot =
+        authentication.snapshot();
+      ProductionRuntime.coordinatorSnapshotValue =
+        authenticationSnapshot;
+      ProductionRuntime.reflectCoordinator(
+        authenticationSnapshot,
+        false);
+      return Promise.resolve(
+        ProductionCoordinatorResult.noChange(
+          'The account authentication engine is already ready'));
+    }
+    if (ProductionRuntime.connectPromise !== undefined) {
+      // A page reattachment can call recovery while the authentication owner
+      // has been destroyed and HarmonyOS is still resolving VPN authorization.
+      // Never recreate that owner inside the single-owner handoff window.
+      return Promise.resolve(
+        ProductionCoordinatorResult.noChange(
+          'VPN authorization and engine ownership handoff are in progress'));
+    }
+    if (ProductionRuntime.suppressHostStopRecoveryValue &&
+      ProductionRuntime.phaseValue === ProductionRuntimePhase.Stopping) {
+      return Promise.resolve(
+        ProductionCoordinatorResult.noChange(
+          'Explicit engine shutdown is still in progress'));
+    }
     const pending: Promise<ProductionCoordinatorResult> | undefined =
-      ProductionRuntime.startPromise;
+      ProductionRuntime.authenticationStartPromise;
     if (pending !== undefined) {
       return pending;
     }
 
     ProductionRuntime.phaseValue =
-      ProductionRuntimePhase.RequestingAuthorization;
+      ProductionRuntimePhase.Initializing;
     ProductionRuntime.detailValue =
-      'Waiting for HarmonyOS VPN authorization';
+      'Recovering Tailscale account state without starting a VPN';
     ProductionRuntime.touch();
     const operation: Promise<ProductionCoordinatorResult> =
-      ProductionRuntime.startAndWaitForCoordinator();
-    ProductionRuntime.startPromise = operation;
+      ProductionRuntime.discoverOrStartAuthenticationRuntime();
+    ProductionRuntime.authenticationStartPromise = operation;
     operation.finally((): void => {
-      if (ProductionRuntime.startPromise === operation) {
-        ProductionRuntime.startPromise = undefined;
+      if (ProductionRuntime.authenticationStartPromise === operation) {
+        ProductionRuntime.authenticationStartPromise = undefined;
       }
     });
     return operation;
@@ -318,6 +462,38 @@ export class ProductionRuntime {
       'Stopping the Tailscale engine before the VPN extension';
     ProductionRuntime.touch();
 
+    const authentication:
+      TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationCoordinatorValue;
+    if (authentication !== undefined &&
+      !ProductionRuntime.hostObservedValue) {
+      ProductionRuntime.authenticationEpochValue += 1;
+      ProductionRuntime.authenticationCoordinatorValue = undefined;
+      authentication.setSnapshotListener(undefined);
+      const stoppedAuthentication: ProductionCoordinatorResult =
+        await ProductionRuntime.retireAuthenticationCoordinator(
+          authentication);
+      if (!stoppedAuthentication.accepted ||
+        authentication.snapshot().lifecycle !==
+          ProductionLifecyclePhase.Stopped) {
+        ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
+        ProductionRuntime.detailValue =
+          'The account authentication engine did not complete cleanup';
+        ProductionRuntime.touch();
+        return stoppedAuthentication;
+      }
+      ProductionRuntime.ownerValue = ProductionRuntimeOwner.None;
+      ProductionRuntime.coordinatorSnapshotValue = undefined;
+      ProductionRuntime.phaseValue = ProductionRuntimePhase.Inactive;
+      ProductionRuntime.detailValue =
+        'The account authentication engine is stopped';
+      ProductionRuntime.touch();
+      return stoppedAuthentication;
+    }
+
+    ProductionRuntime.suppressHostStopRecoveryValue = true;
+    const lifecycleEpoch: number =
+      ProductionRuntime.hostLifecycleGate.currentEpoch();
     let engineResult: ProductionCoordinatorResult =
       ProductionCoordinatorResult.noChange(
         'No live extension control channel was available');
@@ -332,17 +508,25 @@ export class ProductionRuntime {
           false,
           EXTENSION_CONTROL_TIMEOUT_MS);
       } catch (error) {
-        ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
-        ProductionRuntime.detailValue =
-          'The Tailscale engine did not confirm bounded shutdown';
-        ProductionRuntime.touch();
-        return ProductionCoordinatorResult.rejected(
-          ProductionCoordinatorResultCode.CleanupFailed,
-          ProductionRuntime.detailValue);
+        if (ProductionRuntime.hostLifecycleGate.cleanupConfirmed(
+          lifecycleEpoch)) {
+          engineResult = ProductionCoordinatorResult.applied(
+            'The extension host confirmed clean shutdown');
+        } else {
+          ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
+          ProductionRuntime.detailValue =
+            'The Tailscale engine did not confirm bounded shutdown';
+          ProductionRuntime.touch();
+          return ProductionCoordinatorResult.rejected(
+            ProductionCoordinatorResultCode.CleanupFailed,
+            ProductionRuntime.detailValue);
+        }
       }
       if (!engineResult.accepted) {
         return engineResult;
       }
+      ProductionRuntime.hostLifecycleGate.confirmExplicitCleanup(
+        lifecycleEpoch);
     }
 
     let stopOperation: Promise<void>;
@@ -365,8 +549,19 @@ export class ProductionRuntime {
         ProductionCoordinatorResultCode.CleanupFailed,
         ProductionRuntime.detailValue);
     }
+    if (ProductionRuntime.hostLifecycleGate
+      .blocksAuthenticationRecovery()) {
+      ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
+      ProductionRuntime.detailValue =
+        'VPN extension shutdown returned without authoritative engine cleanup';
+      ProductionRuntime.touch();
+      return ProductionCoordinatorResult.rejected(
+        ProductionCoordinatorResultCode.CleanupFailed,
+        ProductionRuntime.detailValue);
+    }
     ProductionRuntime.hostObservedValue = false;
     ProductionRuntime.hostObservationGate.reset();
+    ProductionRuntime.ownerValue = ProductionRuntimeOwner.None;
     ProductionRuntime.coordinatorSnapshotValue = undefined;
     ProductionRuntime.phaseValue = ProductionRuntimePhase.Inactive;
     ProductionRuntime.detailValue =
@@ -386,6 +581,13 @@ export class ProductionRuntime {
     if (!ready.accepted) {
       return ready;
     }
+    const authentication:
+      TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationCoordinatorValue;
+    if (!ProductionRuntime.hostObservedValue &&
+      authentication !== undefined) {
+      return authentication.startFirstLogin(controlUrl, false);
+    }
     return ProductionRuntime.requestResult(
       ProductionIpcCommandAction.SignIn,
       controlUrl,
@@ -397,31 +599,96 @@ export class ProductionRuntime {
   }
 
   static reopenAuthenticationUrl(): Promise<ProductionCoordinatorResult> {
+    const authentication:
+      TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationCoordinatorValue;
+    if (!ProductionRuntime.hostObservedValue &&
+      authentication !== undefined) {
+      return authentication.reopenAuthenticationUrl(false);
+    }
     return ProductionRuntime.requestResult(
       ProductionIpcCommandAction.ReopenAuthenticationUrl);
   }
 
   static cancelInteractiveLogin(): Promise<ProductionCoordinatorResult> {
+    const authentication:
+      TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationCoordinatorValue;
+    if (!ProductionRuntime.hostObservedValue &&
+      authentication !== undefined) {
+      return authentication.cancelInteractiveLogin();
+    }
     return ProductionRuntime.requestResult(
       ProductionIpcCommandAction.CancelInteractiveLogin);
   }
 
   static disconnectTailnet(): Promise<ProductionCoordinatorResult> {
+    const authentication:
+      TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationCoordinatorValue;
+    if (!ProductionRuntime.hostObservedValue &&
+      authentication !== undefined) {
+      return authentication.disconnectTailnet();
+    }
     return ProductionRuntime.requestResult(
       ProductionIpcCommandAction.DisconnectTailnet);
   }
 
   static connectTailnet(): Promise<ProductionCoordinatorResult> {
-    return ProductionRuntime.requestResult(
-      ProductionIpcCommandAction.ConnectTailnet);
+    if (ProductionRuntime.hostObservedValue) {
+      return ProductionRuntime.requestResult(
+        ProductionIpcCommandAction.ConnectTailnet);
+    }
+    const pending: Promise<ProductionCoordinatorResult> | undefined =
+      ProductionRuntime.connectPromise;
+    if (pending !== undefined) {
+      return pending;
+    }
+    ProductionRuntime.connectEpochValue = 0;
+    const operation: Promise<ProductionCoordinatorResult> =
+      ProductionRuntime.connectWithAuthenticationHandoff();
+    ProductionRuntime.connectPromise = operation;
+    operation.then(
+      (): void => {
+        ProductionRuntime.finishConnectOperation(operation);
+      },
+      (): void => {
+        ProductionRuntime.finishConnectOperation(operation);
+      });
+    return operation;
   }
 
-  static logout(): Promise<ProductionCoordinatorResult> {
-    return ProductionRuntime.requestResult(
+  static async logout(): Promise<ProductionCoordinatorResult> {
+    const authentication:
+      TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationCoordinatorValue;
+    if (!ProductionRuntime.hostObservedValue &&
+      authentication !== undefined) {
+      return authentication.logout();
+    }
+    const loggedOut: ProductionCoordinatorResult =
+      await ProductionRuntime.requestResult(
       ProductionIpcCommandAction.Logout);
+    if (!loggedOut.accepted) {
+      return loggedOut;
+    }
+    const stopped: ProductionCoordinatorResult =
+      await ProductionRuntime.stopExtension();
+    if (!stopped.accepted) {
+      return stopped;
+    }
+    await ProductionRuntime.ensureStartedAndRecovered();
+    return loggedOut;
   }
 
   static async listProfiles(): Promise<TailscaleLoginProfileView[]> {
+    const authentication:
+      TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationCoordinatorValue;
+    if (!ProductionRuntime.hostObservedValue &&
+      authentication !== undefined) {
+      return authentication.listProfiles();
+    }
     const message: ProductionIpcStateMessage =
       await ProductionRuntime.requestMessage(
         ProductionIpcCommandAction.ListProfiles);
@@ -437,6 +704,13 @@ export class ProductionRuntime {
   static switchProfile(
     profileId: string
   ): Promise<ProductionCoordinatorResult> {
+    const authentication:
+      TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationCoordinatorValue;
+    if (!ProductionRuntime.hostObservedValue &&
+      authentication !== undefined) {
+      return authentication.switchProfile(profileId);
+    }
     return ProductionRuntime.requestResult(
       ProductionIpcCommandAction.SwitchProfile,
       '',
@@ -447,6 +721,15 @@ export class ProductionRuntime {
     stableNodeId: string,
     allowLanAccess: boolean
   ): Promise<ProductionCoordinatorResult> {
+    const authentication:
+      TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationCoordinatorValue;
+    if (!ProductionRuntime.hostObservedValue &&
+      authentication !== undefined) {
+      return authentication.selectExitNode(
+        stableNodeId,
+        allowLanAccess);
+    }
     return ProductionRuntime.requestResult(
       ProductionIpcCommandAction.SelectExitNode,
       '',
@@ -456,6 +739,13 @@ export class ProductionRuntime {
   }
 
   static disableExitNode(): Promise<ProductionCoordinatorResult> {
+    const authentication:
+      TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationCoordinatorValue;
+    if (!ProductionRuntime.hostObservedValue &&
+      authentication !== undefined) {
+      return authentication.disableExitNode();
+    }
     return ProductionRuntime.requestResult(
       ProductionIpcCommandAction.DisableExitNode);
   }
@@ -463,6 +753,13 @@ export class ProductionRuntime {
   static setExitNodeLanAccess(
     allowLanAccess: boolean
   ): Promise<ProductionCoordinatorResult> {
+    const authentication:
+      TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationCoordinatorValue;
+    if (!ProductionRuntime.hostObservedValue &&
+      authentication !== undefined) {
+      return authentication.setExitNodeLanAccess(allowLanAccess);
+    }
     return ProductionRuntime.requestResult(
       ProductionIpcCommandAction.SetExitNodeLanAccess,
       '',
@@ -472,6 +769,13 @@ export class ProductionRuntime {
   }
 
   static refreshOperationalState(): Promise<ProductionCoordinatorResult> {
+    const authentication:
+      TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationCoordinatorValue;
+    if (!ProductionRuntime.hostObservedValue &&
+      authentication !== undefined) {
+      return authentication.refreshOperationalState();
+    }
     return ProductionRuntime.requestResult(
       ProductionIpcCommandAction.RefreshOperationalState);
   }
@@ -580,6 +884,623 @@ export class ProductionRuntime {
       false);
   }
 
+  private static retireAuthenticationCoordinator(
+    coordinator: TailscaleApplicationCoordinator
+  ): Promise<ProductionCoordinatorResult> {
+    const retiring: TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationRetiringCoordinatorValue;
+    if (retiring !== undefined && retiring !== coordinator) {
+      return Promise.resolve(
+        ProductionCoordinatorResult.rejected(
+          ProductionCoordinatorResultCode.CleanupFailed,
+          'A different authentication engine is still completing cleanup'));
+    }
+    const pending: Promise<ProductionCoordinatorResult> | undefined =
+      ProductionRuntime.authenticationStopPromise;
+    if (retiring === coordinator && pending !== undefined) {
+      return pending;
+    }
+
+    ProductionRuntime.authenticationRetiringCoordinatorValue = coordinator;
+    let operation: Promise<ProductionCoordinatorResult>;
+    try {
+      operation = coordinator.stop();
+    } catch (error) {
+      operation = Promise.reject(
+        new Error('Authentication coordinator stop failed'));
+    }
+    ProductionRuntime.authenticationStopPromise = operation;
+    operation.then(
+      (result: ProductionCoordinatorResult): void => {
+        if (ProductionRuntime.authenticationStopPromise === operation) {
+          ProductionRuntime.authenticationStopPromise = undefined;
+        }
+        if (result.accepted &&
+          coordinator.snapshot().lifecycle ===
+            ProductionLifecyclePhase.Stopped &&
+          ProductionRuntime.authenticationRetiringCoordinatorValue ===
+            coordinator) {
+          ProductionRuntime.authenticationRetiringCoordinatorValue =
+            undefined;
+        }
+      },
+      (): void => {
+        if (ProductionRuntime.authenticationStopPromise === operation) {
+          ProductionRuntime.authenticationStopPromise = undefined;
+        }
+        // Keep the retiring coordinator so the next recovery can retry stop.
+      });
+    return operation;
+  }
+
+  private static rejectAuthenticationRecovery(
+    detail: string
+  ): ProductionCoordinatorResult {
+    ProductionRuntime.ownerValue = ProductionRuntimeOwner.None;
+    ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
+    ProductionRuntime.detailValue = detail;
+    ProductionRuntime.touch();
+    return ProductionCoordinatorResult.rejected(
+      ProductionCoordinatorResultCode.CleanupFailed,
+      detail);
+  }
+
+  private static async finishAuthenticationRetirement():
+    Promise<ProductionCoordinatorResult> {
+    const retiring: TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationRetiringCoordinatorValue;
+    if (retiring === undefined) {
+      return ProductionCoordinatorResult.noChange(
+        'No authentication engine cleanup is pending');
+    }
+    let stopped: ProductionCoordinatorResult;
+    try {
+      stopped =
+        await ProductionRuntime.retireAuthenticationCoordinator(retiring);
+    } catch (error) {
+      return ProductionCoordinatorResult.rejected(
+        ProductionCoordinatorResultCode.CleanupFailed,
+        'The previous authentication engine rejected cleanup');
+    }
+    if (!stopped.accepted ||
+      retiring.snapshot().lifecycle !== ProductionLifecyclePhase.Stopped) {
+      return ProductionCoordinatorResult.rejected(
+        ProductionCoordinatorResultCode.CleanupFailed,
+        'The previous authentication engine did not finish cleanup');
+    }
+    return stopped;
+  }
+
+  private static async retireNonReadyAuthenticationCoordinator():
+    Promise<ProductionCoordinatorResult> {
+    const existing: TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationCoordinatorValue;
+    if (existing === undefined ||
+      existing.snapshot().lifecycle === ProductionLifecyclePhase.Ready) {
+      return ProductionCoordinatorResult.noChange(
+        'No non-ready authentication engine cleanup is pending');
+    }
+
+    let stopOperation: Promise<ProductionCoordinatorResult>;
+    try {
+      stopOperation =
+        ProductionRuntime.retireAuthenticationCoordinator(existing);
+    } catch (error) {
+      return ProductionCoordinatorResult.rejected(
+        ProductionCoordinatorResultCode.CleanupFailed,
+        'The non-ready authentication engine rejected cleanup');
+    }
+    if (ProductionRuntime.authenticationRetiringCoordinatorValue !==
+      existing) {
+      return ProductionCoordinatorResult.rejected(
+        ProductionCoordinatorResultCode.CleanupFailed,
+        'Another authentication engine still owns the cleanup barrier');
+    }
+    ProductionRuntime.authenticationEpochValue += 1;
+    if (ProductionRuntime.authenticationCoordinatorValue === existing) {
+      ProductionRuntime.authenticationCoordinatorValue = undefined;
+    }
+    existing.setSnapshotListener(undefined);
+    let stopped: ProductionCoordinatorResult;
+    try {
+      stopped = await stopOperation;
+    } catch (error) {
+      return ProductionCoordinatorResult.rejected(
+        ProductionCoordinatorResultCode.CleanupFailed,
+        'The non-ready authentication engine rejected cleanup');
+    }
+    if (!stopped.accepted ||
+      existing.snapshot().lifecycle !== ProductionLifecyclePhase.Stopped) {
+      return ProductionCoordinatorResult.rejected(
+        ProductionCoordinatorResultCode.CleanupFailed,
+        'The non-ready authentication engine did not finish cleanup');
+    }
+    return stopped;
+  }
+
+  private static async discoverOrStartAuthenticationRuntime():
+    Promise<ProductionCoordinatorResult> {
+    ProductionRuntime.suppressHostStopRecoveryValue = false;
+    const retired: ProductionCoordinatorResult =
+      await ProductionRuntime.finishAuthenticationRetirement();
+    if (!retired.accepted) {
+      ProductionRuntime.ownerValue = ProductionRuntimeOwner.None;
+      ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
+      ProductionRuntime.detailValue = retired.detail;
+      ProductionRuntime.touch();
+      return retired;
+    }
+    const currentRetired: ProductionCoordinatorResult =
+      await ProductionRuntime.retireNonReadyAuthenticationCoordinator();
+    if (!currentRetired.accepted) {
+      ProductionRuntime.ownerValue = ProductionRuntimeOwner.None;
+      ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
+      ProductionRuntime.detailValue = currentRetired.detail;
+      ProductionRuntime.touch();
+      return currentRetired;
+    }
+    if (await ProductionRuntime.discoverExtensionHost()) {
+      ProductionRuntime.ownerValue =
+        ProductionRuntimeOwner.VpnExtension;
+      return ProductionCoordinatorResult.noChange(
+        'An existing VPN extension engine was recovered');
+    }
+    if (ProductionRuntime.hostLifecycleGate
+      .blocksAuthenticationRecovery()) {
+      return ProductionRuntime.rejectAuthenticationRecovery(
+        'VPN extension ownership is unresolved; no authentication engine was created');
+    }
+
+    const existing: TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationCoordinatorValue;
+    if (existing !== undefined &&
+      existing.snapshot().lifecycle === ProductionLifecyclePhase.Ready) {
+      ProductionRuntime.ownerValue =
+        ProductionRuntimeOwner.Authentication;
+      return ProductionCoordinatorResult.noChange(
+        'The account authentication engine is already ready');
+    }
+    const context: common.UIAbilityContext | undefined =
+      ProductionRuntime.uiContextValue;
+    if (context === undefined) {
+      ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
+      ProductionRuntime.detailValue =
+        'A UI context is required to recover Tailscale account state';
+      ProductionRuntime.touch();
+      return ProductionCoordinatorResult.rejected(
+        ProductionCoordinatorResultCode.InvalidState,
+        ProductionRuntime.detailValue);
+    }
+
+    const epoch: number =
+      ProductionRuntime.authenticationEpochValue + 1;
+    ProductionRuntime.authenticationEpochValue = epoch;
+    let coordinator: TailscaleApplicationCoordinator;
+    try {
+      coordinator = HarmonyAuthenticationFactory.create(context);
+    } catch (error) {
+      ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
+      ProductionRuntime.detailValue =
+        'The account authentication runtime could not be created';
+      ProductionRuntime.touch();
+      return ProductionCoordinatorResult.rejected(
+        ProductionCoordinatorResultCode.EngineCreateFailed,
+        ProductionRuntime.detailValue);
+    }
+    ProductionRuntime.authenticationCoordinatorValue = coordinator;
+    ProductionRuntime.ownerValue =
+      ProductionRuntimeOwner.Authentication;
+    coordinator.setForeground(ProductionRuntime.foregroundValue);
+    coordinator.setSnapshotListener(
+      (snapshot: ProductionApplicationSnapshot): void => {
+        if (epoch !== ProductionRuntime.authenticationEpochValue ||
+          coordinator !==
+            ProductionRuntime.authenticationCoordinatorValue ||
+          ProductionRuntime.hostObservedValue) {
+          return;
+        }
+        ProductionRuntime.coordinatorSnapshotValue = snapshot;
+        ProductionRuntime.reflectCoordinator(snapshot, false);
+      });
+
+    const initialized: ProductionCoordinatorResult =
+      await coordinator.initialize(context.filesDir);
+    if (epoch !== ProductionRuntime.authenticationEpochValue ||
+      coordinator !== ProductionRuntime.authenticationCoordinatorValue) {
+      coordinator.setSnapshotListener(undefined);
+      if (ProductionRuntime.authenticationCoordinatorValue === coordinator) {
+        ProductionRuntime.authenticationCoordinatorValue = undefined;
+      }
+      const stopped: ProductionCoordinatorResult =
+        await ProductionRuntime.retireAuthenticationCoordinator(coordinator);
+      if (!stopped.accepted ||
+        coordinator.snapshot().lifecycle !==
+          ProductionLifecyclePhase.Stopped) {
+        return ProductionCoordinatorResult.rejected(
+          ProductionCoordinatorResultCode.CleanupFailed,
+          'Superseded authentication startup did not complete cleanup');
+      }
+      return ProductionCoordinatorResult.rejected(
+        ProductionCoordinatorResultCode.InvalidState,
+        'Authentication runtime startup was superseded');
+    }
+    if (!initialized.accepted) {
+      coordinator.setSnapshotListener(undefined);
+      if (ProductionRuntime.authenticationCoordinatorValue ===
+        coordinator) {
+        ProductionRuntime.authenticationCoordinatorValue = undefined;
+      }
+      const stopped: ProductionCoordinatorResult =
+        await ProductionRuntime.retireAuthenticationCoordinator(coordinator);
+      if (!stopped.accepted ||
+        coordinator.snapshot().lifecycle !==
+          ProductionLifecyclePhase.Stopped) {
+        ProductionRuntime.ownerValue = ProductionRuntimeOwner.None;
+        ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
+        ProductionRuntime.detailValue =
+          'Failed authentication startup retained its engine lock';
+        ProductionRuntime.touch();
+        return ProductionCoordinatorResult.rejected(
+          ProductionCoordinatorResultCode.CleanupFailed,
+          ProductionRuntime.detailValue);
+      }
+      ProductionRuntime.ownerValue = ProductionRuntimeOwner.None;
+      if (await ProductionRuntime.discoverExtensionHost()) {
+        ProductionRuntime.ownerValue =
+          ProductionRuntimeOwner.VpnExtension;
+        return ProductionCoordinatorResult.noChange(
+          'A concurrently running VPN extension owns the saved profile');
+      }
+      ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
+      ProductionRuntime.detailValue = initialized.detail;
+      ProductionRuntime.touch();
+      return initialized;
+    }
+
+    const recovered: ProductionCoordinatorResult =
+      await coordinator.recoverSavedProfile(false);
+    if (epoch !== ProductionRuntime.authenticationEpochValue ||
+      coordinator !== ProductionRuntime.authenticationCoordinatorValue) {
+      coordinator.setSnapshotListener(undefined);
+      if (ProductionRuntime.authenticationCoordinatorValue === coordinator) {
+        ProductionRuntime.authenticationCoordinatorValue = undefined;
+      }
+      const stopped: ProductionCoordinatorResult =
+        await ProductionRuntime.retireAuthenticationCoordinator(coordinator);
+      if (!stopped.accepted ||
+        coordinator.snapshot().lifecycle !==
+          ProductionLifecyclePhase.Stopped) {
+        return ProductionCoordinatorResult.rejected(
+          ProductionCoordinatorResultCode.CleanupFailed,
+          'Superseded authentication recovery did not complete cleanup');
+      }
+      return ProductionCoordinatorResult.rejected(
+        ProductionCoordinatorResultCode.InvalidState,
+        'Authentication recovery was superseded');
+    }
+    if (recovered.accepted) {
+      await coordinator.refreshOperationalState();
+    }
+    ProductionRuntime.ownerValue =
+      ProductionRuntimeOwner.Authentication;
+    ProductionRuntime.phaseValue = ProductionRuntimePhase.Ready;
+    ProductionRuntime.detailValue = recovered.accepted ?
+      'Tailscale account state is ready; VPN is disconnected' :
+      'Sign in to Tailscale; VPN permission has not been requested';
+    ProductionRuntime.touch();
+    return initialized;
+  }
+
+  private static async connectWithAuthenticationHandoff():
+    Promise<ProductionCoordinatorResult> {
+    const ready: ProductionCoordinatorResult =
+      await ProductionRuntime.ensureStartedAndRecovered();
+    if (!ready.accepted) {
+      return ready;
+    }
+    if (ProductionRuntime.hostObservedValue) {
+      return ProductionRuntime.requestResult(
+        ProductionIpcCommandAction.ConnectTailnet);
+    }
+    const authentication: TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.authenticationCoordinatorValue;
+    if (authentication === undefined) {
+      return ProductionCoordinatorResult.rejected(
+        ProductionCoordinatorResultCode.InvalidState,
+        'The account authentication engine is unavailable');
+    }
+
+    ProductionRuntime.phaseValue = ProductionRuntimePhase.Stopping;
+    ProductionRuntime.detailValue =
+      'Saving the account and releasing the authentication engine';
+    ProductionRuntime.touch();
+    const handoff: ProductionCoordinatorResult =
+      await authentication.prepareVpnHandoff();
+    if (!handoff.accepted) {
+      ProductionRuntime.reflectCoordinator(
+        authentication.snapshot(),
+        false);
+      return handoff;
+    }
+    authentication.setSnapshotListener(undefined);
+    if (ProductionRuntime.authenticationCoordinatorValue ===
+      authentication) {
+      ProductionRuntime.authenticationCoordinatorValue = undefined;
+    }
+    ProductionRuntime.authenticationEpochValue += 1;
+    ProductionRuntime.ownerValue = ProductionRuntimeOwner.None;
+
+    try {
+      await ProductionRuntime.ensureUiClient();
+    } catch (error) {
+      return ProductionRuntime.restoreAuthenticationAfterHandoffFailure(
+        'The VPN extension control channel is unavailable');
+    }
+    ProductionRuntime.phaseValue =
+      ProductionRuntimePhase.RequestingAuthorization;
+    ProductionRuntime.detailValue =
+      'Approve HarmonyOS VPN access to connect this signed-in account';
+    ProductionRuntime.suppressHostStopRecoveryValue = false;
+    ProductionRuntime.touch();
+
+    const startEpoch: number =
+      ProductionRuntime.hostLifecycleGate.beginStart();
+    if (startEpoch <= 0) {
+      return ProductionRuntime.rejectAuthenticationRecovery(
+        'A previous VPN extension lifecycle still owns the recovery barrier');
+    }
+    ProductionRuntime.connectEpochValue = startEpoch;
+    let startOperation: Promise<void>;
+    try {
+      startOperation = vpnExtension.startVpnExtensionAbility(
+        ProductionRuntime.extensionWant());
+    } catch (error) {
+      startOperation = Promise.reject(
+        new Error('HarmonyOS rejected the extension start request'));
+    }
+    startOperation.then(
+      (): void => {
+      },
+      (): void => {
+        ProductionRuntime.handleVpnStartRejected(startEpoch);
+      });
+    const authorization: BoundedVoidOutcome =
+      await ProductionRuntime.awaitVoidOutcome(
+        startOperation,
+        VPN_AUTHORIZATION_TIMEOUT_MS);
+    if (authorization === BoundedVoidOutcome.Rejected) {
+      let stopped: boolean =
+        ProductionRuntime.hostLifecycleGate.cleanupConfirmed(
+          startEpoch);
+      if (!stopped) {
+        stopped = ProductionRuntime.hostLifecycleGate
+          .confirmNoExtensionStarted(startEpoch);
+      }
+      if (!stopped) {
+        stopped =
+          await ProductionRuntime.confirmExtensionStoppedAfterFailedStart(
+            startEpoch);
+      }
+      if (!stopped) {
+        ProductionRuntime.ownerValue = ProductionRuntimeOwner.None;
+        ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
+        ProductionRuntime.detailValue =
+          'VPN authorization was rejected and extension cleanup is unresolved';
+        ProductionRuntime.touch();
+        return ProductionCoordinatorResult.rejected(
+          ProductionCoordinatorResultCode.CleanupFailed,
+          ProductionRuntime.detailValue);
+      }
+      return ProductionRuntime.restoreAuthenticationAfterHandoffFailure(
+        'HarmonyOS VPN authorization was not granted');
+    }
+    if (authorization === BoundedVoidOutcome.TimedOut) {
+      const stopped: boolean =
+        await ProductionRuntime.confirmExtensionStoppedAfterFailedStart(
+          startEpoch);
+      if (!stopped) {
+        ProductionRuntime.ownerValue = ProductionRuntimeOwner.None;
+        ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
+        ProductionRuntime.detailValue =
+          'VPN authorization timed out and extension cleanup is unresolved';
+        ProductionRuntime.touch();
+        return ProductionCoordinatorResult.rejected(
+          ProductionCoordinatorResultCode.CleanupFailed,
+          ProductionRuntime.detailValue);
+      }
+      return ProductionRuntime.restoreAuthenticationAfterHandoffFailure(
+        'HarmonyOS VPN authorization timed out');
+    }
+
+    const extensionSnapshot: ProductionApplicationSnapshot | undefined =
+      await ProductionRuntime.waitForCoordinator();
+    if (extensionSnapshot === undefined ||
+      extensionSnapshot.lifecycle !== ProductionLifecyclePhase.Ready) {
+      const stopped: boolean =
+        await ProductionRuntime.confirmExtensionStoppedAfterFailedStart(
+          startEpoch);
+      if (!stopped) {
+        ProductionRuntime.ownerValue = ProductionRuntimeOwner.None;
+        ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
+        ProductionRuntime.detailValue =
+          'VPN startup is unresolved; account recovery is paused to prevent two engines';
+        ProductionRuntime.touch();
+        return ProductionCoordinatorResult.rejected(
+          ProductionCoordinatorResultCode.CleanupFailed,
+          ProductionRuntime.detailValue);
+      }
+      return ProductionRuntime.restoreAuthenticationAfterHandoffFailure(
+        'The VPN extension did not publish a ready protected engine');
+    }
+
+    ProductionRuntime.ownerValue =
+      ProductionRuntimeOwner.VpnExtension;
+    if (ProductionRuntime.foregroundValue) {
+      const foregroundResult: ProductionCoordinatorResult =
+        await ProductionRuntime.requestResult(
+          ProductionIpcCommandAction.SetForeground,
+          '',
+          '',
+          '',
+          false,
+          true,
+          EXTENSION_CONTROL_TIMEOUT_MS);
+      if (!foregroundResult.accepted) {
+        return foregroundResult;
+      }
+    }
+    return ProductionRuntime.requestResult(
+      ProductionIpcCommandAction.ConnectTailnet);
+  }
+
+  private static async restoreAuthenticationAfterHandoffFailure(
+    detail: string
+  ): Promise<ProductionCoordinatorResult> {
+    ProductionRuntime.hostObservedValue = false;
+    ProductionRuntime.hostObservationGate.reset();
+    ProductionRuntime.ownerValue = ProductionRuntimeOwner.None;
+    ProductionRuntime.phaseValue = ProductionRuntimePhase.Initializing;
+    ProductionRuntime.detailValue =
+      'Restoring the signed-in account without VPN';
+    ProductionRuntime.touch();
+    let restored: ProductionCoordinatorResult =
+      ProductionCoordinatorResult.rejected(
+        ProductionCoordinatorResultCode.EngineCreateFailed,
+        'Account runtime recovery has not started');
+    for (let attempt: number = 0;
+      attempt < AUTHENTICATION_RESTORE_ATTEMPTS;
+      attempt++) {
+      restored =
+        await ProductionRuntime.discoverOrStartAuthenticationRuntime();
+      if (restored.accepted ||
+        restored.code !==
+          ProductionCoordinatorResultCode.EngineCreateFailed) {
+        break;
+      }
+      await ProductionRuntime.delay(
+        AUTHENTICATION_RESTORE_RETRY_MS);
+    }
+    if (!restored.accepted) {
+      ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
+      ProductionRuntime.detailValue =
+        detail + '; account runtime recovery also failed';
+      ProductionRuntime.touch();
+      return ProductionCoordinatorResult.rejected(
+        ProductionCoordinatorResultCode.CleanupFailed,
+        ProductionRuntime.detailValue);
+    }
+    return ProductionCoordinatorResult.rejected(
+      ProductionCoordinatorResultCode.ConnectFailed,
+      detail + '; the signed-in account was preserved');
+  }
+
+  private static async confirmExtensionStoppedAfterFailedStart(
+    startEpoch: number
+  ): Promise<boolean> {
+    let engineCleanupConfirmed: boolean = false;
+    if (ProductionRuntime.hostObservedValue) {
+      try {
+        const cleanup: ProductionCoordinatorResult =
+          await ProductionRuntime.requestResult(
+          ProductionIpcCommandAction.StopExtension,
+          '',
+          '',
+          '',
+          false,
+          false,
+          EXTENSION_CONTROL_TIMEOUT_MS);
+        engineCleanupConfirmed = cleanup.accepted &&
+          ProductionRuntime.hostLifecycleGate
+            .confirmExplicitCleanup(startEpoch);
+      } catch (error) {
+      }
+    }
+    if (!engineCleanupConfirmed) {
+      engineCleanupConfirmed =
+        ProductionRuntime.hostLifecycleGate.cleanupConfirmed(
+          startEpoch);
+    }
+    let stopOperation: Promise<void>;
+    try {
+      stopOperation = vpnExtension.stopVpnExtensionAbility(
+        ProductionRuntime.extensionWant());
+    } catch (error) {
+      ProductionRuntime.hostLifecycleGate.quarantine(startEpoch);
+      return false;
+    }
+    const stopOutcome: BoundedVoidOutcome =
+      await ProductionRuntime.awaitVoidOutcome(
+        stopOperation,
+        EXTENSION_CONTROL_TIMEOUT_MS);
+    if (stopOutcome !== BoundedVoidOutcome.Resolved) {
+      ProductionRuntime.hostLifecycleGate.quarantine(startEpoch);
+      return false;
+    }
+    if (!engineCleanupConfirmed &&
+      !await ProductionRuntime.waitForExtensionTeardown(
+        startEpoch)) {
+      ProductionRuntime.hostLifecycleGate.quarantine(startEpoch);
+      return false;
+    }
+    ProductionRuntime.hostObservedValue = false;
+    ProductionRuntime.hostObservationGate.reset();
+    ProductionRuntime.ownerValue = ProductionRuntimeOwner.None;
+    return true;
+  }
+
+  private static async discoverExtensionHost(): Promise<boolean> {
+    if (ProductionRuntime.hostObservedValue) {
+      return true;
+    }
+    try {
+      await ProductionRuntime.ensureUiClient();
+      const client: ProductionIpcUiClient | undefined =
+        ProductionRuntime.uiClientValue;
+      if (client === undefined) {
+        return false;
+      }
+      await client.request(
+        ProductionIpcCommandAction.RequestSnapshot,
+        '',
+        '',
+        '',
+        false,
+        false,
+        HOST_DISCOVERY_TIMEOUT_MS);
+    } catch (error) {
+      return ProductionRuntime.hostObservedValue;
+    }
+    return ProductionRuntime.hostObservedValue;
+  }
+
+  private static async prepareAndCreateExtensionRuntime(
+    context: vpnExtension.VpnExtensionContext
+  ): Promise<ProductionCoordinatorResult> {
+    const existing: TailscaleApplicationCoordinator | undefined =
+      ProductionRuntime.coordinatorValue;
+    const existingHost: ProductionIpcExtensionHost | undefined =
+      ProductionRuntime.extensionHostValue;
+    if (existing !== undefined &&
+      existingHost !== undefined &&
+      existing.snapshot().lifecycle ===
+        ProductionLifecyclePhase.Ready) {
+      return ProductionCoordinatorResult.noChange(
+        'The production extension runtime already exists');
+    }
+    if (existing !== undefined || existingHost !== undefined) {
+      const retired: ProductionCoordinatorResult =
+        await ProductionRuntime.destroyExtensionRuntime();
+      if (!retired.accepted ||
+        ProductionRuntime.coordinatorValue !== undefined ||
+        ProductionRuntime.extensionHostValue !== undefined) {
+        return ProductionCoordinatorResult.rejected(
+          ProductionCoordinatorResultCode.CleanupFailed,
+          'The previous production extension did not confirm cleanup; a new engine was not created');
+      }
+    }
+    return ProductionRuntime.createExtensionRuntime(context);
+  }
+
   private static async createExtensionRuntime(
     context: vpnExtension.VpnExtensionContext
   ): Promise<ProductionCoordinatorResult> {
@@ -598,6 +1519,10 @@ export class ProductionRuntime {
     try {
       await host.start();
     } catch (error) {
+      try {
+        await host.stop();
+      } catch (cleanupError) {
+      }
       return ProductionCoordinatorResult.rejected(
         ProductionCoordinatorResultCode.HandlerRegistrationFailed,
         'The cross-process extension control channel could not start');
@@ -616,11 +1541,9 @@ export class ProductionRuntime {
         context,
         new CrossProcessUiLinkOpener(host));
     } catch (error) {
-      if (ProductionRuntime.extensionHostValue === host) {
-        ProductionRuntime.extensionHostValue = undefined;
-      }
-      await host.stop();
-      return ProductionCoordinatorResult.rejected(
+      return ProductionRuntime.rejectExtensionStartupAfterCleanup(
+        undefined,
+        host,
         ProductionCoordinatorResultCode.EngineCreateFailed,
         'The production coordinator could not be created');
     }
@@ -641,62 +1564,69 @@ export class ProductionRuntime {
         context.filesDir,
         epoch);
     } catch (error) {
-      coordinator.setSnapshotListener(undefined);
-      try {
-        await coordinator.stop();
-      } catch (cleanupError) {
-      }
-      await host.stop();
-      if (ProductionRuntime.coordinatorValue === coordinator) {
-        ProductionRuntime.coordinatorValue = undefined;
-      }
-      if (ProductionRuntime.extensionHostValue === host) {
-        ProductionRuntime.extensionHostValue = undefined;
-      }
-      return ProductionCoordinatorResult.rejected(
+      return ProductionRuntime.rejectExtensionStartupAfterCleanup(
+        coordinator,
+        host,
         ProductionCoordinatorResultCode.EngineStartFailed,
         'The production coordinator failed during initialization');
     }
     if (!ProductionRuntime.extensionEpochGate.isCurrent(epoch) ||
       coordinator !== ProductionRuntime.coordinatorValue) {
-      await coordinator.stop();
-      await host.stop();
-      return ProductionCoordinatorResult.rejected(
+      return ProductionRuntime.rejectExtensionStartupAfterCleanup(
+        coordinator,
+        host,
         ProductionCoordinatorResultCode.InvalidState,
         'A newer VPN extension lifecycle superseded initialization');
     }
     try {
       await host.publishHostReady(coordinator.snapshot());
     } catch (error) {
-      coordinator.setSnapshotListener(undefined);
-      try {
-        await coordinator.stop();
-      } catch (cleanupError) {
-      }
-      await host.stop();
-      if (ProductionRuntime.coordinatorValue === coordinator) {
-        ProductionRuntime.coordinatorValue = undefined;
-      }
-      if (ProductionRuntime.extensionHostValue === host) {
-        ProductionRuntime.extensionHostValue = undefined;
-      }
-      return ProductionCoordinatorResult.rejected(
+      return ProductionRuntime.rejectExtensionStartupAfterCleanup(
+        coordinator,
+        host,
         ProductionCoordinatorResultCode.HandlerRegistrationFailed,
         'The initialized extension could not publish its ready state');
     }
     if (!ProductionRuntime.extensionEpochGate.isCurrent(epoch) ||
       coordinator !== ProductionRuntime.coordinatorValue) {
-      coordinator.setSnapshotListener(undefined);
-      try {
-        await coordinator.stop();
-      } catch (cleanupError) {
-      }
-      await host.stop();
-      return ProductionCoordinatorResult.rejected(
+      return ProductionRuntime.rejectExtensionStartupAfterCleanup(
+        coordinator,
+        host,
         ProductionCoordinatorResultCode.InvalidState,
         'VPN extension startup was cancelled while publishing readiness');
     }
     return result;
+  }
+
+  private static async rejectExtensionStartupAfterCleanup(
+    coordinator: TailscaleApplicationCoordinator | undefined,
+    host: ProductionIpcExtensionHost,
+    code: ProductionCoordinatorResultCode,
+    detail: string
+  ): Promise<ProductionCoordinatorResult> {
+    ProductionRuntime.extensionEpochGate.cancel();
+    if (ProductionRuntime.extensionHostValue !== host ||
+      (coordinator !== undefined &&
+        ProductionRuntime.coordinatorValue !== coordinator)) {
+      return ProductionCoordinatorResult.rejected(
+        ProductionCoordinatorResultCode.CleanupFailed,
+        detail +
+          '; extension ownership changed before cleanup could be verified');
+    }
+    if (coordinator !== undefined) {
+      coordinator.setSnapshotListener(undefined);
+    }
+    const cleanup: ProductionCoordinatorResult =
+      await ProductionRuntime.destroyExtensionRuntime();
+    if (!cleanup.accepted ||
+      ProductionRuntime.coordinatorValue !== undefined ||
+      ProductionRuntime.extensionHostValue !== undefined) {
+      return ProductionCoordinatorResult.rejected(
+        ProductionCoordinatorResultCode.CleanupFailed,
+        detail +
+          '; cleanup remains unresolved, so a replacement engine is blocked');
+    }
+    return ProductionCoordinatorResult.rejected(code, detail);
   }
 
   private static async initializeAndRecover(
@@ -725,66 +1655,6 @@ export class ProductionRuntime {
     }
     await coordinator.refreshOperationalState();
     return initialized;
-  }
-
-  private static async startAndWaitForCoordinator():
-    Promise<ProductionCoordinatorResult> {
-    try {
-      await ProductionRuntime.ensureUiClient();
-    } catch (error) {
-      return ProductionCoordinatorResult.rejected(
-        ProductionCoordinatorResultCode.HandlerRegistrationFailed,
-        'The secure VPN extension control channel is unavailable');
-    }
-    let startOperation: Promise<void>;
-    try {
-      startOperation = vpnExtension.startVpnExtensionAbility(
-        ProductionRuntime.extensionWant());
-    } catch (error) {
-      startOperation = Promise.reject(
-        new Error('HarmonyOS rejected the extension start request'));
-    }
-    const started: boolean = await ProductionRuntime.awaitVoidBounded(
-      startOperation,
-      COORDINATOR_ATTACH_TIMEOUT_MS);
-    if (!started) {
-      ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
-      ProductionRuntime.detailValue =
-        'HarmonyOS VPN authorization or extension startup timed out';
-      ProductionRuntime.touch();
-      return ProductionCoordinatorResult.rejected(
-        ProductionCoordinatorResultCode.InvalidState,
-        ProductionRuntime.detailValue);
-    }
-
-    const ready: ProductionApplicationSnapshot | undefined =
-      await ProductionRuntime.waitForCoordinator();
-    if (ready === undefined ||
-      ready.lifecycle !== ProductionLifecyclePhase.Ready) {
-      ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
-      ProductionRuntime.detailValue =
-        'The VPN extension started without a ready Tailscale coordinator';
-      ProductionRuntime.touch();
-      return ProductionCoordinatorResult.rejected(
-        ProductionCoordinatorResultCode.InvalidState,
-        ProductionRuntime.detailValue);
-    }
-    if (ProductionRuntime.foregroundValue) {
-      const foregroundResult: ProductionCoordinatorResult =
-        await ProductionRuntime.requestResult(
-        ProductionIpcCommandAction.SetForeground,
-        '',
-        '',
-        '',
-        false,
-        true,
-        EXTENSION_CONTROL_TIMEOUT_MS);
-      if (!foregroundResult.accepted) {
-        return foregroundResult;
-      }
-    }
-    return ProductionCoordinatorResult.applied(
-      'The protected Tailscale engine is ready');
   }
 
   private static waitForCoordinator():
@@ -885,16 +1755,58 @@ export class ProductionRuntime {
   private static receiveIpcState(
     message: ProductionIpcStateMessage
   ): void {
-    const synchronizeForeground: boolean =
-      ProductionRuntime.hostObservationGate.observe(message);
+    const cleanHostStop: boolean =
+      message.kind === ProductionIpcStateKind.HostStopping &&
+      (message.snapshot === undefined ||
+        message.snapshot.lifecycle === ProductionLifecyclePhase.Stopped);
+    let recoverAfterHostStop: boolean = false;
+    let synchronizeForeground: boolean = false;
     if (message.kind === ProductionIpcStateKind.HostStopping) {
+      const stopping: ProductionHostStopObservation =
+        ProductionRuntime.hostLifecycleGate.observeHostStopping(
+          message.hostId,
+          cleanHostStop,
+          ProductionRuntime.connectPromise !== undefined,
+          ProductionRuntime.suppressHostStopRecoveryValue,
+          ProductionRuntime.uiContextValue !== undefined);
+      if (!stopping.accepted) {
+        return;
+      }
+      recoverAfterHostStop =
+        stopping.recoverNow;
+      synchronizeForeground =
+        ProductionRuntime.hostObservationGate.observe(message);
       ProductionRuntime.hostObservedValue = false;
+      ProductionRuntime.ownerValue =
+        ProductionRuntime.authenticationCoordinatorValue === undefined ?
+          ProductionRuntimeOwner.None :
+          ProductionRuntimeOwner.Authentication;
       ProductionRuntime.phaseValue = ProductionRuntimePhase.Stopping;
     } else {
       // Any sequence-gated state response is proof that the bundle-restricted
       // extension host is alive. This includes discovery CommandResult
       // messages from an extension that predated the current UIAbility.
+      if (ProductionRuntime.hostLifecycleGate.observeHostActive(
+        message.hostId) <= 0) {
+        return;
+      }
+      synchronizeForeground =
+        ProductionRuntime.hostObservationGate.observe(message);
       ProductionRuntime.hostObservedValue = true;
+      ProductionRuntime.ownerValue =
+        ProductionRuntimeOwner.VpnExtension;
+      const authentication:
+        TailscaleApplicationCoordinator | undefined =
+        ProductionRuntime.authenticationCoordinatorValue;
+      if (authentication !== undefined) {
+        ProductionRuntime.authenticationEpochValue += 1;
+        ProductionRuntime.authenticationCoordinatorValue = undefined;
+        authentication.setSnapshotListener(undefined);
+        const stopOperation: Promise<ProductionCoordinatorResult> =
+          ProductionRuntime.retireAuthenticationCoordinator(authentication);
+        stopOperation.catch((): void => {
+        });
+      }
     }
     if (synchronizeForeground) {
       ProductionRuntime.replayForegroundToObservedHost();
@@ -904,6 +1816,9 @@ export class ProductionRuntime {
       ProductionRuntime.reflectCoordinator(
         message.snapshot,
         message.truncated);
+      if (recoverAfterHostStop) {
+        ProductionRuntime.recoverAuthenticationAfterHostStop();
+      }
       return;
     }
     ProductionRuntime.truncatedValue = message.truncated;
@@ -915,6 +1830,9 @@ export class ProductionRuntime {
         ' Some cross-process list details were omitted by the payload bound.';
     }
     ProductionRuntime.touch();
+    if (recoverAfterHostStop) {
+      ProductionRuntime.recoverAuthenticationAfterHostStop();
+    }
   }
 
   private static reflectCoordinator(
@@ -1034,6 +1952,118 @@ export class ProductionRuntime {
       false,
       ProductionRuntime.foregroundValue,
       EXTENSION_CONTROL_TIMEOUT_MS).catch((): void => {
+      });
+  }
+
+  private static finishConnectOperation(
+    operation: Promise<ProductionCoordinatorResult>
+  ): void {
+    if (ProductionRuntime.connectPromise !== operation) {
+      return;
+    }
+    ProductionRuntime.connectPromise = undefined;
+    const startEpoch: number =
+      ProductionRuntime.connectEpochValue;
+    ProductionRuntime.connectEpochValue = 0;
+    const recover: boolean =
+      ProductionRuntime.hostLifecycleGate.finishConnect(
+        startEpoch,
+        ProductionRuntime.hostObservedValue,
+        ProductionRuntime.uiContextValue !== undefined,
+        ProductionRuntime.suppressHostStopRecoveryValue);
+    if (recover) {
+      ProductionRuntime.recoverAuthenticationAfterHostStop();
+    }
+  }
+
+  private static handleVpnStartRejected(startEpoch: number): void {
+    const rejected: ProductionHostStopObservation =
+      ProductionRuntime.hostLifecycleGate.observeStartRejected(
+        startEpoch,
+        ProductionRuntime.connectPromise !== undefined,
+        ProductionRuntime.suppressHostStopRecoveryValue,
+        ProductionRuntime.uiContextValue !== undefined);
+    if (rejected.accepted && rejected.recoverNow &&
+      !ProductionRuntime.hostObservedValue) {
+      ProductionRuntime.recoverAuthenticationAfterHostStop();
+    }
+  }
+
+  private static recoverAuthenticationAfterHostStop(): void {
+    ProductionRuntime.ensureStartedAndRecovered().then(
+      (result: ProductionCoordinatorResult): void => {
+        if (!result.accepted) {
+          ProductionRuntime.ownerValue = ProductionRuntimeOwner.None;
+          ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
+          ProductionRuntime.detailValue =
+            'The VPN extension stopped, but account recovery did not complete';
+          ProductionRuntime.touch();
+        }
+      },
+      (): void => {
+        ProductionRuntime.ownerValue = ProductionRuntimeOwner.None;
+        ProductionRuntime.phaseValue = ProductionRuntimePhase.Error;
+        ProductionRuntime.detailValue =
+          'The VPN extension stopped, but account recovery did not complete';
+        ProductionRuntime.touch();
+      });
+  }
+
+  private static waitForExtensionTeardown(
+    startEpoch: number
+  ): Promise<boolean> {
+    return new Promise<boolean>(
+      (resolve: (stopped: boolean) => void): void => {
+        const startedAt: number = Date.now();
+        const poll: () => void = (): void => {
+          if (ProductionRuntime.hostLifecycleGate.cleanupConfirmed(
+            startEpoch)) {
+            resolve(true);
+            return;
+          }
+          if (Date.now() - startedAt >=
+            EXTENSION_TEARDOWN_TIMEOUT_MS) {
+            resolve(false);
+            return;
+          }
+          setTimeout(poll, 50);
+        };
+        poll();
+      });
+  }
+
+  private static awaitVoidOutcome(
+    operation: Promise<void>,
+    timeoutMs: number
+  ): Promise<BoundedVoidOutcome> {
+    return new Promise<BoundedVoidOutcome>(
+      (resolve: (outcome: BoundedVoidOutcome) => void): void => {
+        let settled: boolean = false;
+        operation.then(
+          (): void => {
+            if (!settled) {
+              settled = true;
+              resolve(BoundedVoidOutcome.Resolved);
+            }
+          },
+          (): void => {
+            if (!settled) {
+              settled = true;
+              resolve(BoundedVoidOutcome.Rejected);
+            }
+          });
+        setTimeout((): void => {
+          if (!settled) {
+            settled = true;
+            resolve(BoundedVoidOutcome.TimedOut);
+          }
+        }, timeoutMs);
+      });
+  }
+
+  private static delay(timeoutMs: number): Promise<void> {
+    return new Promise<void>((resolve: () => void): void => {
+      setTimeout(resolve, timeoutMs);
     });
   }
 

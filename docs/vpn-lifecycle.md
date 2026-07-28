@@ -2,15 +2,39 @@
 
 ## Scope
 
-The production lifecycle is coordinated by
-`TailscaleApplicationCoordinator` and `PlatformVpnBroker`. It is separate from
-the historical P0/GoProbe diagnostic lifecycle, which creates only the isolated
+The production lifecycle is coordinated by `ProductionRuntime` and one
+role-specific `TailscaleApplicationCoordinator`. It is separate from the
+historical P0/GoProbe diagnostic lifecycle, which creates only the isolated
 `198.18.0.0/15` count-and-drop tunnel.
 
-The production implementation passes host and API 21 compile gates. The tested
-API 21 emulator did not provide the third-party VPN authorization component and
-never invoked `TailVpnExtensionAbility.onCreate`, so none of the production VPN
-or TUN transitions below has target evidence.
+The established production baseline passes host and API 21 compile gates. The
+authentication-before-VPN role and strict cross-process handoff are
+implemented in source; their complete gate rerun is not claimed here. The
+tested API 21 emulator did not provide the third-party VPN authorization
+component and never invoked `TailVpnExtensionAbility.onCreate`, so none of the
+production VPN or TUN transitions below has target evidence. That historical
+run also did not execute the new authentication role.
+
+## Two-phase production lifecycle
+
+The normal user flow has two mutually exclusive native owners:
+
+1. The UI process owns an `Authentication` engine. It recovers or creates the
+   Tailscale identity with `WantRunning=false`. It has no TUN, route/DNS
+   adapter, VPN netstack, or `VpnConnection.protect` callback.
+2. The signed-in user may select an Exit Node preference while disconnected.
+3. Only **Connect** tears down the authentication owner and requests HarmonyOS
+   VPN authorization.
+4. The extension process then owns a `VPN` engine, recovers the same
+   HUKS-backed identity, sets `WantRunning=true`, and applies the protected
+   data path.
+
+Both roles use the same app-private state directory, guarded by one
+`.tailscale-harmony-engine.lock`. The lock file is opened without following
+symlinks, validated as a regular single-link file, forced to mode `0600`, and
+held by a non-blocking exclusive `fcntl` write lock until native engine
+destroy. A lock conflict fails creation with `AlreadyRunning`; it is never
+resolved by copying identity through IPC.
 
 ## Lifecycle meanings
 
@@ -19,16 +43,18 @@ The application coordinator uses these phases:
 | Phase | Meaning |
 | --- | --- |
 | `New` | No production engine has been initialized |
-| `PrimingPlatform` | Callbacks, HUKS, and the pre-TUN socket-protection context are being prepared |
+| `PrimingPlatform` | Role-appropriate callbacks and HUKS are being prepared; only VPN also primes a socket-protection context |
 | `CreatedPlatformNotReady` | An engine generation exists, but platform readiness is not yet confirmed |
 | `StartingEngine` | The platform is ready and `LocalBackend` is starting |
-| `Ready` | Engine, notification watcher, and physical-network monitor are ready for login/backend work |
+| `Ready` | The selected role's engine, notification watcher, and physical-network monitor are ready for backend work |
 | `Stopping` | New platform work is disabled and ordered teardown is running |
 | `Stopped` | Engine and VPN resources have been released |
 | `FailedClosed` | Startup, platform work, or cleanup failed without permitting a positive connectivity claim |
 
 `Ready` does **not** mean authenticated, VPN running, peer reachable, DNS
-working, or Exit Node active. Those are separate backend and data-plane states.
+working, or Exit Node active. An authentication-role coordinator can be
+`Ready` while the account is `SignedOut` or `SignedIn` and the VPN is absent.
+Those are separate backend and data-plane states.
 
 The platform VPN broker uses finer-grained phases:
 
@@ -46,33 +72,78 @@ The platform VPN broker uses finer-grained phases:
 ## Cross-process entry
 
 The Stage Model UIAbility and VPN extension run in separate processes. The UI
-therefore cannot hold or call the coordinator directly.
+cannot hold or call the extension coordinator directly, but it may own the
+separate authentication coordinator while no extension host exists.
 
-Before requesting `startVpnExtensionAbility`, the UI starts a
-`ProductionIpcUiClient` subscribed to same-bundle state and authentication
-events. The system may then request VPN authorization and create the extension.
-In `Tailscale` mode, `TailVpnExtensionAbility.onCreate` starts the
-`ProductionIpcExtensionHost` before coordinator initialization. Only the
-extension process owns HUKS, `VpnConnection`, LocalAPI, the native engine, and
-the TUN.
+On UI startup, `ProductionRuntime` subscribes `ProductionIpcUiClient` and sends
+a bounded snapshot discovery request. If an existing extension responds, the
+UI treats its snapshot as authoritative and does not create an authentication
+engine. If no host is observed, it creates the UI-process authentication
+coordinator, acquires the state lock, and recovers the account without
+requesting a VPN extension.
 
-After initialization and saved-profile recovery, the extension publishes a
-fresh host ID plus a `HostReady` snapshot. The UI accepts only increasing
-sequences from that active host and waits at most 10 seconds for a ready or
-fail-closed coordinator snapshot. Commands are request-ID correlated,
-serialized in the extension, and time bounded. If the UIAbility is recreated
-while the extension stays alive, its new subscriber sends a bounded
-`RequestSnapshot` discovery command to re-establish the host and current
-snapshot. A first observation or replacement host replays the UI's current
-foreground state. An extension-local epoch invalidates an asynchronous startup
-before `onDestroy` awaits cleanup, preventing a cancelled startup from
-publishing a late ready state.
+**Connect** first calls `prepareVpnHandoff`. The authentication coordinator:
 
-This handoff compiles but has not run on a target. The tested emulator stopped
-at VPN authorization before creating either the diagnostic or production
-extension lifecycle.
+1. confirms a current profile and node key;
+2. forces and rereads `WantRunning=false`;
+3. quiesces notifications and LocalAPI work;
+4. stops and destroys the native engine; and
+5. releases process callback ownership and the state-directory lock.
 
-## Ordered production startup
+Only a successful cleanup result permits
+`startVpnExtensionAbility`. The human-facing system authorization operation
+uses a two-minute application deadline rather than the old ten-second
+coordinator-attach window. After the system start completes, extension host
+readiness is still bounded.
+
+In `Tailscale` mode, `TailVpnExtensionAbility.onCreate` starts
+`ProductionIpcExtensionHost` before coordinator initialization. The extension
+must acquire the same state lock, recover the HUKS-backed profile, and publish
+a fresh host ID plus `HostReady`. The UI then sends `ConnectTailnet`, which
+sets `WantRunning=true`. Commands are request-ID correlated, serialized in the
+extension, and time bounded.
+
+On authorization timeout, `ProductionRuntime` requests extension shutdown and
+waits for the bounded system stop operation. It recreates the authentication
+owner only when either the correlated `StopExtension` command confirmed
+coordinator cleanup or a clean `HostStopping` snapshot arrived with lifecycle
+`Stopped`. If shutdown cannot be confirmed, the owner remains `None` and
+account recovery pauses; the application does not risk a second engine.
+
+The same clean `HostStopping` event can arrive after successful
+system-initiated cleanup. Outside an active Connect handoff, the UI
+automatically recreates the authentication owner. If the UIAbility is
+recreated while the extension stays alive, snapshot discovery instead
+re-establishes the current host.
+
+Interactive login or reauthentication inside the extension also enters the
+explicit-connect policy: it forces `WantRunning=false` and remains disconnected
+after browser success until a new **Connect** action.
+
+This handoff is implemented but has not run on a target. The historical
+emulator stopped at VPN authorization in the diagnostic path and never
+exercised this login-first production sequence.
+
+## Ordered authentication startup
+
+Authentication startup prepares only the control plane:
+
+1. Register process-owned native event and secure-store request forwarders.
+2. Verify the HUKS-backed state service.
+3. Create ABI 1.2 role `Authentication`, acquiring the exclusive state lock.
+4. Bind the engine generation and mark authentication platform services ready.
+5. Start Go `LocalBackend`, LocalAPI, notification watching, and physical
+   network monitoring without TUN, router/DNS, netstack, or VPN protect
+   callbacks.
+6. Recover saved state and force `WantRunning=false`, or allow browser login
+   with the same false preference.
+7. Enter `SignedIn` only after the node key/current profile is authoritative.
+
+The authentication role uses physical-network sockets directly because this
+application owns no VPN. Any ArkTS auth-provider request to create a VPN or
+protect a socket is rejected as a role violation.
+
+## Ordered VPN-role startup
 
 Startup deliberately prepares the outer network path before `LocalBackend` can
 open any socket:
@@ -82,8 +153,8 @@ open any socket:
 3. Allocate a `VpnConnection` protection context. API 21 permits
    `VpnConnection.protect` before `VpnConnection.create`; this does not create
    a tunnel or bypass system authorization.
-4. Create the native engine while `platformReady` remains false. The C ABI
-   returns a new opaque generation.
+4. Create ABI 1.2 role `VPN` while `platformReady` remains false. Creation
+   acquires the state lock and returns a new opaque generation.
 5. Bind the platform broker to that generation and apply the latest
    physical-network/IPv6 policy.
 6. Enable platform requests and call `setPlatformReady(true)`.
@@ -95,12 +166,12 @@ open any socket:
    only then flush the deferred engine TUN attach.
 9. Start the generation-scoped notification watcher.
 10. Start the Harmony physical-network monitor.
-11. Enter `Ready`. Only now may profile recovery or interactive login begin.
+11. Enter `Ready`, recover the HUKS-backed profile, and accept
+    `ConnectTailnet` so `WantRunning=true`.
 
 Failure at any step invokes bounded cleanup and leaves an explicit
-`FailedClosed` result. Browser launch and VPN creation are not prerequisites
-for the coordinator's `Ready` phase; they occur later in response to backend
-state and route configuration.
+`FailedClosed` result. A recovered profile or browser handoff is not itself
+evidence that the VPN/TUN data path is running.
 
 ## Router callback to initial TUN
 
@@ -193,7 +264,8 @@ serialized, idempotent shutdown:
 5. Once detach is confirmed, release the OS VPN connection.
 6. Stop the engine, cancelling LocalAPI calls and shutting down
    `LocalBackend`, netstack, monitor, event bus, and socket hook.
-7. Destroy the opaque engine and release process handler ownership.
+7. Destroy the opaque engine, release process handler ownership, and close the
+   state-directory lock descriptor.
 8. If engine stop/destroy and VPN release are confirmed, clear the generation
    and enter `Stopped`.
 
@@ -241,13 +313,20 @@ reconfiguration remains fail-closed. See
 ## System destruction and process loss
 
 The ability lifecycle must call coordinator stop before releasing its
-`VpnExtensionContext`. The extension publishes `HostStopping`, stops its
-CommonEvent host, and rejects late UI commands. `onDestroy` can begin
-best-effort async cleanup, but HarmonyOS may terminate the process without
-allowing arbitrary promises to finish. The OS ultimately reclaims process
-descriptors; the application must reconcile HUKS/backend state and system VPN
-state on the next launch. A fresh extension host ID invalidates pending results
-and state from the older process.
+`VpnExtensionContext`. After successful cleanup, the extension publishes
+`HostStopping` with lifecycle `Stopped`, stops its CommonEvent host, and
+rejects late UI commands. The foreground UI uses that clean event to recover
+the authentication owner automatically. A `HostStopping` event without clean
+`Stopped` lifecycle is not sufficient ownership evidence.
+
+`onDestroy` can begin best-effort async cleanup, but HarmonyOS may terminate
+the process without allowing arbitrary promises to finish. The OS ultimately
+reclaims process descriptors; the application must reconcile HUKS/backend
+state and system VPN state on the next launch. A fresh extension host ID
+invalidates pending results and state from the older process. Process death
+closes the `fcntl` lock descriptor in the kernel; the next role must still
+reconcile encrypted backend state and any system VPN state rather than
+assuming the prior cleanup ran.
 
 No clean process-death, reboot, upgrade, or extension-replacement behavior is
 claimed until it is exercised on a supported target.
@@ -257,6 +336,13 @@ claimed until it is exercised on a supported target.
 The present target evidence stopped before the first production VPN transition:
 
 - signed HAP verification and Go runtime identity/startup: passed narrowly;
+- production authentication-role startup/login: not exercised;
+- launch and sign-in without a VPN prompt: not exercised;
+- `WantRunning=false` identity/Exit Node persistence and strict owner handoff:
+  not exercised;
+- two-minute authorization timeout, cleanup-proven restoration, clean
+  `HostStopping` auto-recovery, and explicit-connect extension reauthentication:
+  not exercised;
 - system VPN authorization UI: unavailable on the tested emulator image;
 - VPN extension `onCreate`: not delivered;
 - `VpnConnection.create`: not reached;

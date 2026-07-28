@@ -32,6 +32,8 @@ export default class TailVpnExtensionAbility extends VpnExtensionAbility impleme
   private modeRejected: boolean = false;
   private productionStartup:
     Promise<ProductionCoordinatorResult> | undefined = undefined;
+  private productionCleanup:
+    Promise<ProductionCoordinatorResult> | undefined = undefined;
 
   onCreate(want: Want): void {
     Logger.info('VpnExtensionAbility onCreate');
@@ -54,6 +56,7 @@ export default class TailVpnExtensionAbility extends VpnExtensionAbility impleme
           return;
         }
         this.productionMode = true;
+        this.productionCleanup = undefined;
         this.productionStartup =
           ProductionRuntime.extensionCreated(this.context);
         this.productionStartup.then(
@@ -64,7 +67,7 @@ export default class TailVpnExtensionAbility extends VpnExtensionAbility impleme
             Logger.error(
               'Production VPN initialization was rejected: ' +
               result.code);
-            ProductionRuntime.extensionDestroyed().catch(
+            this.stopProductionRuntime().catch(
               (error: Error): void => {
                 Logger.error(
                   'Rejected production initialization cleanup failed: ' +
@@ -79,6 +82,14 @@ export default class TailVpnExtensionAbility extends VpnExtensionAbility impleme
               ErrorNormalizer.fromError(
                 error,
                 'Initialize Tailscale engine').message);
+            this.stopProductionRuntime().catch(
+              (cleanupError: Error): void => {
+                Logger.error(
+                  'Failed production initialization cleanup failed: ' +
+                  ErrorNormalizer.fromError(
+                    cleanupError,
+                    'Clean up Tailscale engine').message);
+              });
           });
         return;
       }
@@ -121,7 +132,7 @@ export default class TailVpnExtensionAbility extends VpnExtensionAbility impleme
       return;
     }
     if (this.productionMode) {
-      ProductionRuntime.extensionDestroyed().catch(
+      this.stopProductionRuntime().catch(
         (error: Error): void => {
           Logger.error(
             'Production VPN cleanup failed: ' +
@@ -145,7 +156,7 @@ export default class TailVpnExtensionAbility extends VpnExtensionAbility impleme
   async stopTunnel(): Promise<void> {
     if (this.productionMode) {
       const result: ProductionCoordinatorResult =
-        await ProductionRuntime.extensionDestroyed();
+        await this.stopProductionRuntime();
       if (!result.accepted) {
         throw new Error(result.detail);
       }
@@ -166,6 +177,31 @@ export default class TailVpnExtensionAbility extends VpnExtensionAbility impleme
       const cleanupError: Error = error as Error;
       throw new Error(cleanupError.message);
     }
+  }
+
+  private stopProductionRuntime():
+    Promise<ProductionCoordinatorResult> {
+    const existing: Promise<ProductionCoordinatorResult> | undefined =
+      this.productionCleanup;
+    if (existing !== undefined) {
+      return existing;
+    }
+    const operation: Promise<ProductionCoordinatorResult> =
+      ProductionRuntime.extensionDestroyed();
+    this.productionCleanup = operation;
+    operation.then(
+      (result: ProductionCoordinatorResult): void => {
+        if (!result.accepted &&
+          this.productionCleanup === operation) {
+          this.productionCleanup = undefined;
+        }
+      },
+      (): void => {
+        if (this.productionCleanup === operation) {
+          this.productionCleanup = undefined;
+        }
+      });
+    return operation;
   }
 
   private async createTunnel(generation: number): Promise<void> {

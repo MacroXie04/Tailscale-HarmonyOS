@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 struct ts_engine {
@@ -21,6 +22,11 @@ extern char *ts_result_string_go(ts_result result);
 extern ts_result ts_engine_create_go(
     ts_platform_callbacks *callbacks,
     char *state_directory,
+    ts_engine **out_engine);
+extern ts_result ts_engine_create_v2_go(
+    ts_platform_callbacks *callbacks,
+    char *state_directory,
+    ts_engine_role role,
     ts_engine **out_engine);
 extern ts_result ts_engine_localapi_go(
     ts_engine *engine,
@@ -63,6 +69,19 @@ ts_result ts_engine_create(
     return ts_engine_create_go(
         (ts_platform_callbacks *)callbacks,
         (char *)state_directory,
+        out_engine);
+}
+
+ts_result ts_engine_create_v2(
+    const ts_platform_callbacks *callbacks,
+    const char *state_directory,
+    ts_engine_role role,
+    ts_engine **out_engine)
+{
+    return ts_engine_create_v2_go(
+        (ts_platform_callbacks *)callbacks,
+        (char *)state_directory,
+        role,
         out_engine);
 }
 
@@ -297,6 +316,72 @@ int ts_harmony_dup_cloexec(int fd)
         duplicated = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     } while (duplicated < 0 && errno == EINTR);
     return duplicated < 0 ? -errno : duplicated;
+}
+
+int ts_harmony_engine_lock_acquire(const char *state_directory)
+{
+    static const char lock_name[] = ".tailscale-harmony-engine.lock";
+    int directory_fd = -1;
+    int lock_fd = -1;
+    struct flock lock = {0};
+    struct stat status = {0};
+
+    if (state_directory == NULL || state_directory[0] == '\0') {
+        return -EINVAL;
+    }
+    do {
+        directory_fd = open(state_directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } while (directory_fd == -1 && errno == EINTR);
+    if (directory_fd == -1) {
+        return -errno;
+    }
+    do {
+        lock_fd = openat(
+            directory_fd,
+            lock_name,
+            O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW,
+            S_IRUSR | S_IWUSR);
+    } while (lock_fd == -1 && errno == EINTR);
+    {
+        const int open_errno = errno;
+        (void)close(directory_fd);
+        if (lock_fd == -1) {
+            return -open_errno;
+        }
+    }
+    if (fstat(lock_fd, &status) != 0) {
+        const int validation_errno = errno;
+        (void)close(lock_fd);
+        return -validation_errno;
+    }
+    if (!S_ISREG(status.st_mode) || status.st_nlink != 1) {
+        (void)close(lock_fd);
+        return -EINVAL;
+    }
+    if (fchmod(lock_fd, S_IRUSR | S_IWUSR) != 0) {
+        const int mode_errno = errno;
+        (void)close(lock_fd);
+        return -mode_errno;
+    }
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    do {
+        if (fcntl(lock_fd, F_SETLK, &lock) == 0) {
+            return lock_fd;
+        }
+    } while (errno == EINTR);
+    {
+        const int lock_errno = errno;
+        (void)close(lock_fd);
+        return -lock_errno;
+    }
+}
+
+void ts_harmony_engine_lock_release(int lock_fd)
+{
+    if (lock_fd >= 0) {
+        (void)close(lock_fd);
+    }
 }
 
 const char *ts_harmony_result_string(ts_result result)

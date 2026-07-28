@@ -697,6 +697,7 @@ struct AsyncEngineContext
     EngineOperation operation = EngineOperation::Create;
     uint32_t generation = 0;
     std::string state_directory;
+    ts_engine_role runtime_role = TS_ENGINE_ROLE_VPN;
     bool boolean_value = false;
     int32_t descriptor = -1;
     uint32_t mtu = 0;
@@ -1247,8 +1248,11 @@ class EngineBridge
         callbacks.abi_version = TS_HARMONY_ABI_VERSION_CURRENT;
         callbacks.context = this;
         callbacks.log_message = LogCallback;
-        callbacks.protect_socket = ProtectSocketCallback;
-        callbacks.request_vpn_reconfigure = ReconfigureCallback;
+        if (context->runtime_role == TS_ENGINE_ROLE_VPN)
+        {
+            callbacks.protect_socket = ProtectSocketCallback;
+            callbacks.request_vpn_reconfigure = ReconfigureCallback;
+        }
         callbacks.secure_store_set = SecureStoreSetCallback;
         callbacks.secure_store_get = SecureStoreGetCallback;
         callbacks.secure_store_free = SecureStoreFreeCallback;
@@ -1257,7 +1261,8 @@ class EngineBridge
 
         ts_engine *created = nullptr;
         context->result_code =
-            ts_engine_create(&callbacks, context->state_directory.c_str(), &created);
+            ts_engine_create_v2(&callbacks, context->state_directory.c_str(),
+                                context->runtime_role, &created);
         if (context->result_code != TS_RESULT_OK || created == nullptr)
         {
             if (context->result_code == TS_RESULT_OK)
@@ -1624,12 +1629,14 @@ bool ReadCallbackArguments(napi_env env, napi_callback_info info, size_t maximum
 
 napi_value EngineCreate(napi_env env, napi_callback_info info)
 {
-    size_t count = 1;
-    napi_value arguments[1] = {nullptr};
+    size_t count = 2;
+    napi_value arguments[2] = {nullptr, nullptr};
     EngineBridgeEnvironment *environment = nullptr;
-    if (!ReadCallbackArguments(env, info, 1, &count, arguments, &environment) || count != 1)
+    if (!ReadCallbackArguments(env, info, 2, &count, arguments, &environment) ||
+        (count != 1 && count != 2))
     {
-        return ThrowTypeError(env, "engineCreate requires one state-directory string");
+        return ThrowTypeError(
+            env, "engineCreate requires a state-directory string and optional runtime role");
     }
     auto *context = new (std::nothrow) AsyncEngineContext();
     if (context == nullptr)
@@ -1643,6 +1650,16 @@ napi_value EngineCreate(napi_env env, napi_callback_info info)
         delete context;
         return ThrowTypeError(env, "stateDirectory must be a bounded string without NUL bytes");
     }
+    int32_t runtime_role = TS_ENGINE_ROLE_VPN;
+    if (count == 2 &&
+        !ReadInt32(env, arguments[1], TS_ENGINE_ROLE_AUTHENTICATION,
+                   TS_ENGINE_ROLE_VPN, &runtime_role))
+    {
+        delete context;
+        return ThrowTypeError(
+            env, "runtimeRole must be Authentication (1) or Vpn (2)");
+    }
+    context->runtime_role = static_cast<ts_engine_role>(runtime_role);
     return QueueEngineOperation(env, environment, context);
 }
 
