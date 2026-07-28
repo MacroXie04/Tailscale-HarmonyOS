@@ -39,9 +39,7 @@ export class VpnConfigFactory {
       isIPv4Accepted: true,
       isIPv6Accepted: false,
       isInternal: false,
-      isBlocking: false,
-      trustedApplications: [],
-      blockedApplications: []
+      isBlocking: false
     };
     return config;
   }

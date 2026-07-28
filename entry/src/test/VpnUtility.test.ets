@@ -31,6 +31,8 @@ export default function utilityTest(): void {
       expect(config.isIPv4Accepted).assertTrue();
       expect(config.isIPv6Accepted).assertFalse();
       expect(config.isBlocking).assertFalse();
+      expect(config.trustedApplications === undefined).assertTrue();
+      expect(config.blockedApplications === undefined).assertTrue();
     });
 
     it('redactsDiagnostics', 0, () => {
