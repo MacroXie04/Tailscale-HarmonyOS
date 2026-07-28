@@ -54,6 +54,8 @@ class RecordingOpener implements LinkOpener {
 
 class FakeLoginBackend implements LoginBackend {
   readonly calls: string[] = [];
+  failWantRunning: boolean = false;
+  wantRunningPauseBarrier: Promise<void> | undefined = undefined;
   statusValue: TailscaleStatusView = makeStatus(
     TailscaleBackendState.NeedsLogin, false);
   prefsValue: TailscalePrefsView = new TailscalePrefsView(
@@ -97,14 +99,27 @@ class FakeLoginBackend implements LoginBackend {
   setWantRunning(
     wantRunning: boolean): Promise<TailscalePrefsView> {
     this.calls.push('want:' + (wantRunning ? 'true' : 'false'));
-    this.prefsValue = new TailscalePrefsView(
-      this.prefsValue.controlUrl,
-      wantRunning,
-      false,
-      this.prefsValue.corpDns,
-      this.prefsValue.exitNodeId,
-      this.prefsValue.exitNodeAllowLanAccess);
-    return Promise.resolve(this.prefsValue);
+    if (this.failWantRunning) {
+      return Promise.reject(
+        new Error('synthetic WantRunning persistence failure'));
+    }
+    const persist: () => TailscalePrefsView =
+      (): TailscalePrefsView => {
+        this.prefsValue = new TailscalePrefsView(
+          this.prefsValue.controlUrl,
+          wantRunning,
+          false,
+          this.prefsValue.corpDns,
+          this.prefsValue.exitNodeId,
+          this.prefsValue.exitNodeAllowLanAccess);
+        return this.prefsValue;
+      };
+    const barrier: Promise<void> | undefined =
+      !wantRunning ? this.wantRunningPauseBarrier : undefined;
+    if (barrier !== undefined) {
+      return barrier.then(persist);
+    }
+    return Promise.resolve(persist());
   }
 
   startLoginInteractive(): Promise<void> {
@@ -399,7 +414,7 @@ export default function loginControllerTest(): void {
         expect(fixture.backend.calls.includes('want:false')).assertFalse();
       });
 
-    it('revokesExplicitConnectAllowanceWhenNeedsLoginIsNotified',
+    it('persistsExplicitConnectPauseBeforeNeedsLoginNotificationReturns',
       0, async () => {
         const fixture: ControllerFixture =
           new ControllerFixture(LoginRuntimeMode.ExplicitConnect);
@@ -417,12 +432,17 @@ export default function loginControllerTest(): void {
 
         fixture.backend.statusValue =
           makeStatus(TailscaleBackendState.NeedsLogin, true, true);
+        const callsBeforeNeedsLogin: number =
+          fixture.backend.calls.length;
         expect(await fixture.controller.handleNotification(
           notification(
             generation,
             'BackendStateChanged',
             ',"state":"NeedsLogin"'),
           true)).assertTrue();
+        expect(fixture.backend.prefsValue.wantRunning).assertFalse();
+        expect(fixture.backend.calls.slice(callsBeforeNeedsLogin)
+          .includes('want:false')).assertTrue();
         expect(fixture.controller.snapshot().authentication.state)
           .assertEqual(AuthenticationState.ReauthenticationRequired);
 
@@ -447,7 +467,7 @@ export default function loginControllerTest(): void {
           .assertEqual(AuthenticationState.SignedIn);
       });
 
-    it('revokesExplicitConnectAllowanceWhenBrowseToUrlStartsReauth',
+    it('persistsExplicitConnectPauseBeforeBrowseToUrlNotificationReturns',
       0, async () => {
         const fixture: ControllerFixture =
           new ControllerFixture(LoginRuntimeMode.ExplicitConnect);
@@ -463,12 +483,17 @@ export default function loginControllerTest(): void {
         const generation: number =
           fixture.controller.snapshot().engineGeneration;
 
+        const callsBeforeBrowseToUrl: number =
+          fixture.backend.calls.length;
         expect(await fixture.controller.handleNotification(
           notification(
             generation,
             'BrowseToURL',
             ',"url":"https://login.tailscale.com/a/reauth"'),
           true)).assertTrue();
+        expect(fixture.backend.prefsValue.wantRunning).assertFalse();
+        expect(fixture.backend.calls.slice(callsBeforeBrowseToUrl)
+          .includes('want:false')).assertTrue();
         expect(fixture.controller.snapshot().authentication.state)
           .assertEqual(AuthenticationState.WaitingForAuthorization);
 
@@ -489,6 +514,78 @@ export default function loginControllerTest(): void {
           .includes('want:false')).assertTrue();
         expect(fixture.controller.snapshot().authentication.state)
           .assertEqual(AuthenticationState.SignedIn);
+      });
+
+    it('doesNotOpenStaleAuthUrlAfterOperationChangesDuringPause',
+      0, async () => {
+        const fixture: ControllerFixture =
+          new ControllerFixture(LoginRuntimeMode.ExplicitConnect);
+        const alice: TailscaleLoginProfileView =
+          makeProfile('a001', 'Alice', DEFAULT_TAILSCALE_CONTROL_URL);
+        fixture.backend.profileStatusValue =
+          new TailscaleProfileStatusView(alice, [alice]);
+        fixture.backend.statusValue =
+          makeStatus(TailscaleBackendState.Running, true);
+        fixture.backend.prefsValue = new TailscalePrefsView(
+          DEFAULT_TAILSCALE_CONTROL_URL, true, false, true, '', false);
+        expect(await fixture.controller.recoverAfterRestart()).assertTrue();
+        const generation: number =
+          fixture.controller.snapshot().engineGeneration;
+
+        let releasePause: () => void = (): void => {
+        };
+        fixture.backend.wantRunningPauseBarrier =
+          new Promise<void>((resolve: () => void): void => {
+            releasePause = resolve;
+          });
+        const staleNotification: Promise<boolean> =
+          fixture.controller.handleNotification(
+            notification(
+              generation,
+              'BrowseToURL',
+              ',"url":"https://login.tailscale.com/a/stale"'),
+            true);
+        await Promise.resolve();
+        expect(await fixture.controller.logout()).assertTrue();
+        expect(fixture.controller.snapshot().authentication.state)
+          .assertEqual(AuthenticationState.SignedOut);
+
+        releasePause();
+        expect(await staleNotification).assertFalse();
+        expect(fixture.opener.opened.length).assertEqual(0);
+        expect(fixture.controller.snapshot().authentication.state)
+          .assertEqual(AuthenticationState.SignedOut);
+      });
+
+    it('blocksBrowseToUrlWhenVpnPauseCannotBePersisted',
+      0, async () => {
+        const fixture: ControllerFixture =
+          new ControllerFixture(LoginRuntimeMode.ExplicitConnect);
+        const alice: TailscaleLoginProfileView =
+          makeProfile('a001', 'Alice', DEFAULT_TAILSCALE_CONTROL_URL);
+        fixture.backend.profileStatusValue =
+          new TailscaleProfileStatusView(alice, [alice]);
+        fixture.backend.statusValue =
+          makeStatus(TailscaleBackendState.Running, true);
+        fixture.backend.prefsValue = new TailscalePrefsView(
+          DEFAULT_TAILSCALE_CONTROL_URL, true, false, true, '', false);
+        expect(await fixture.controller.recoverAfterRestart()).assertTrue();
+        const generation: number =
+          fixture.controller.snapshot().engineGeneration;
+        fixture.backend.failWantRunning = true;
+
+        expect(await fixture.controller.handleNotification(
+          notification(
+            generation,
+            'BrowseToURL',
+            ',"url":"https://login.tailscale.com/a/blocked"'),
+          true)).assertFalse();
+        expect(fixture.backend.prefsValue.wantRunning).assertTrue();
+        expect(fixture.opener.opened.length).assertEqual(0);
+        expect(fixture.controller.snapshot().authentication.state)
+          .assertEqual(AuthenticationState.Error);
+        expect(fixture.controller.snapshot().authentication.detail
+          .includes('VPN pause could not be persisted')).assertTrue();
       });
 
     it('abandonsLoginWithoutLoggingOutOrDeletingIdentity', 0, async () => {

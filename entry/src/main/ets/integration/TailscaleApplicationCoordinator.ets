@@ -36,6 +36,7 @@ import {
   ApplicationStateSnapshot,
   ApplicationStateStore,
   AsyncOperationContext,
+  AuthenticationState,
   EngineState,
   EngineStateSnapshot,
   ExitNodeCandidateSnapshot,
@@ -1738,6 +1739,19 @@ EngineGenerationSource {
             await this.login.handleNotification(
               payload,
               this.foregroundValue);
+          if (!handled &&
+            this.operationalContextCurrent(
+              generation,
+              applicationGeneration) &&
+            this.stateStore.snapshot().authentication.state ===
+              AuthenticationState.Error &&
+            this.role === ProductionCoordinatorRole.Vpn) {
+            await this.failClosedAfterPlatformFailure(
+              generation,
+              'Authentication notification failed before reauthentication ' +
+                'could continue safely');
+            return;
+          }
           if (handled &&
             this.operationalContextCurrent(
               generation,

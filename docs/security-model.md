@@ -143,18 +143,24 @@ prevents a destroyed or superseded initialization from publishing late state.
 its coordinator snapshot has lifecycle `Stopped`. That clean state is proof
 that system cleanup released the extension engine. An ambiguous host loss,
 `Stopping`, or failed-closed snapshot does not authorize a second owner.
+Unresolved authorization cleanup is retained as a monotonic host/epoch
+quarantine across UIAbility detach and reattach. Cleanup from a replacement or
+retired host cannot consume that quarantine; only definitive no-start evidence
+or clean teardown for the matching lifecycle can release it.
 
 The normal login-before-VPN URL stays within the UI process, remains in
 memory, and is bounded to 4096 characters. If the extension later requires
 reauthentication, the validated URL crosses only the same-bundle auth-request
 event. In both cases the UI requires a foreground ability, rechecks the
 allowed scheme before `openLink`, and never copies URL details into a snapshot
-or diagnostic. Browser acceptance still is not authentication proof.
+or diagnostic. Before opening the URL, it persists `WantRunning=false`. A
+failure to persist that pause blocks the browser and fails the VPN coordinator
+closed. Browser acceptance still is not authentication proof.
 
 The established IPC controls are build verified, not target verified. The IPC
 Hypium test sources type-check through `UnitTestBuild`, but their assertions
-did not run. The new role handoff is implemented but needs its complete gate
-rerun. Target acceptance must also exercise separate-process restart,
+did not run. The new role handoff passes the current host, native, and API 21
+compile gates. Target acceptance must also exercise separate-process restart,
 subscriber timing, duplicate/stale events, publisher filtering, timeouts,
 background browser denial, payload bounds, and lock contention.
 

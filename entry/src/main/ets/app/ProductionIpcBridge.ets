@@ -102,6 +102,7 @@ export class ProductionIpcStateAdmission {
  */
 export class ProductionIpcStateSequenceGate {
   private activeHostId: string = '';
+  private retiredHostIds: string[] = [];
   private lastSequence: number = 0;
 
   accept(
@@ -110,13 +111,30 @@ export class ProductionIpcStateSequenceGate {
   ): ProductionIpcStateAdmission {
     let hostChanged: boolean = false;
     if (message.kind === ProductionIpcStateKind.HostReady) {
+      if (this.isRetiredHost(message.hostId)) {
+        return new ProductionIpcStateAdmission(false, false, false);
+      }
       if (message.hostId !== this.activeHostId) {
+        this.retireHost(this.activeHostId);
         this.activeHostId = message.hostId;
         this.lastSequence = 0;
         hostChanged = true;
       }
     } else if (this.activeHostId.length === 0) {
-      this.activeHostId = message.hostId;
+      if (this.retiredHostIds.length > 0) {
+        const replacementDiscovery: boolean =
+          message.kind === ProductionIpcStateKind.CommandResult &&
+          correlatedCommandResult &&
+          !this.isRetiredHost(message.hostId);
+        if (!replacementDiscovery) {
+          return new ProductionIpcStateAdmission(false, false, false);
+        }
+        this.activeHostId = message.hostId;
+        this.lastSequence = 0;
+        hostChanged = true;
+      } else {
+        this.activeHostId = message.hostId;
+      }
     } else if (message.hostId !== this.activeHostId) {
       return new ProductionIpcStateAdmission(false, false, false);
     }
@@ -130,10 +148,33 @@ export class ProductionIpcStateSequenceGate {
     if (!staleSequence && message.sequence > 0) {
       this.lastSequence = message.sequence;
     }
+    if (message.kind === ProductionIpcStateKind.HostStopping) {
+      this.retireHost(this.activeHostId);
+      this.activeHostId = '';
+      this.lastSequence = 0;
+    }
     return new ProductionIpcStateAdmission(
       true,
       !staleSequence,
       hostChanged);
+  }
+
+  private isRetiredHost(hostId: string): boolean {
+    for (let index: number = 0;
+      index < this.retiredHostIds.length;
+      index += 1) {
+      if (this.retiredHostIds[index] === hostId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private retireHost(hostId: string): void {
+    if (hostId.length === 0 || this.isRetiredHost(hostId)) {
+      return;
+    }
+    this.retiredHostIds.push(hostId);
   }
 }
 
@@ -343,7 +384,8 @@ export class ProductionIpcUiClient {
     }
     if (admission.hostChanged) {
       this.rejectPending(
-        'The VPN extension restarted before the command completed');
+        'The VPN extension restarted before the command completed',
+        correlatedPending === undefined ? '' : message.requestId);
     }
     if (message.kind === ProductionIpcStateKind.HostStopping) {
       this.rejectPending(
@@ -426,12 +468,21 @@ export class ProductionIpcUiClient {
     });
   }
 
-  private rejectPending(detail: string): void {
-    this.pending.forEach((pending: PendingStateRequest): void => {
+  private rejectPending(
+    detail: string,
+    retainedRequestId: string = ''
+  ): void {
+    this.pending.forEach((
+      pending: PendingStateRequest,
+      requestId: string
+    ): void => {
+      if (requestId === retainedRequestId) {
+        return;
+      }
       clearTimeout(pending.timerId);
       pending.reject(new Error(detail));
+      this.pending.delete(requestId);
     });
-    this.pending.clear();
   }
 }
 

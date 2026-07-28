@@ -227,7 +227,11 @@ system stop operation. It may restore the authentication owner only when
 coordinator cleanup was confirmed by a successful `StopExtension` result or
 the extension published a clean `HostStopping` snapshot whose lifecycle is
 `Stopped`. A timeout without that evidence leaves ownership `None` and reports
-cleanup unresolved.
+cleanup unresolved. That state is a persistent host/epoch quarantine: page
+reattachment, a replacement extension, or a late message from a retired host
+cannot create an authentication owner or release the barrier. A late rejection
+of the matching system start promise may release it as definitive no-start
+evidence; a late resolution still waits for matching host teardown.
 
 If authorization is rejected or extension startup is otherwise definitively
 stopped, the same single-owner rule applies before account recovery. A clean
@@ -236,6 +240,11 @@ to recreate the authentication owner automatically, provided no Connect
 handoff is still in flight. If extension ownership is unresolved, the UI does
 not start another engine; the lock and explicit error prevent concurrent state
 writers.
+
+For extension-owned reauthentication, the controller writes and rereads
+`WantRunning=false` before it opens the browser. If that write fails, the URL
+is not opened; the VPN coordinator enters fail-closed teardown instead of
+continuing with an unpaused data plane.
 
 ## Profile switching, cancellation, and logout
 

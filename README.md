@@ -25,7 +25,9 @@ tears down the authentication coordinator and asks HarmonyOS to start the VPN
 extension. VPN authorization has a two-minute application deadline. On
 timeout, account ownership is restored only after successful
 `StopExtension` cleanup or a clean `HostStopping` snapshot with lifecycle
-`Stopped`. The role handoff passes the current Go host tests, native tests,
+`Stopped`. Ambiguous cleanup remains quarantined across UI reattachment and
+is bound to the exact extension host/epoch; another host cannot release it.
+The role handoff passes the current Go host tests, native tests,
 strict OpenHarmony ARM64 engine build, and API 21 ArkTS compile gate. The
 ArkTS test sources compile but their Hypium assertions did not execute, and
 target behavior must still be recorded separately.
@@ -158,6 +160,8 @@ The production path is designed to stop rather than weaken these invariants:
    through IPC to work around it.
 10. Interactive login or reauthentication in the VPN extension also forces
     `WantRunning=false`; browser success requires a new explicit **Connect**.
+    If that pause cannot be persisted, the browser remains closed and the VPN
+    coordinator tears down fail-closed.
     A clean system `HostStopping` with lifecycle `Stopped` automatically
     restores the disconnected authentication owner.
 
