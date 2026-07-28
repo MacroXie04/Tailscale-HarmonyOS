@@ -420,17 +420,45 @@ export class HarmonyNetworkMonitor {
     this.coalescer.reset();
     const monitor: PhysicalNetworkEventSource =
       this.platform.createEventSource();
-    monitor.onAvailable(this.availableHandler);
-    monitor.onCapabilities(this.capabilitiesHandler);
-    monitor.onProperties(this.propertiesHandler);
-    monitor.onLost(this.lostHandler);
-    monitor.onUnavailable(this.unavailableHandler);
-    await monitor.register();
-    if (generation !== this.generation) {
+    this.eventSource = monitor;
+    monitor.onAvailable((handle: connection.NetHandle): void => {
+      if (this.isCurrentEventSource(generation, monitor)) {
+        this.availableHandler(handle);
+      }
+    });
+    monitor.onCapabilities((info: connection.NetCapabilityInfo): void => {
+      if (this.isCurrentEventSource(generation, monitor)) {
+        this.capabilitiesHandler(info);
+      }
+    });
+    monitor.onProperties(
+      (info: connection.NetConnectionPropertyInfo): void => {
+        if (this.isCurrentEventSource(generation, monitor)) {
+          this.propertiesHandler(info);
+        }
+      });
+    monitor.onLost((handle: connection.NetHandle): void => {
+      if (this.isCurrentEventSource(generation, monitor)) {
+        this.lostHandler(handle);
+      }
+    });
+    monitor.onUnavailable((): void => {
+      if (this.isCurrentEventSource(generation, monitor)) {
+        this.unavailableHandler();
+      }
+    });
+    try {
+      await monitor.register();
+    } catch (error) {
+      if (this.eventSource === monitor) {
+        this.eventSource = undefined;
+      }
+      throw new Error('network monitor registration failed');
+    }
+    if (!this.isCurrentEventSource(generation, monitor)) {
       await monitor.unregister();
       return;
     }
-    this.eventSource = monitor;
     this.registered = true;
     await this.discoverPhysicalNetwork(generation);
   }
@@ -450,6 +478,14 @@ export class HarmonyNetworkMonitor {
 
   isRunning(): boolean {
     return this.registered;
+  }
+
+  private isCurrentEventSource(
+    generation: number,
+    source: PhysicalNetworkEventSource
+  ): boolean {
+    return generation === this.generation &&
+      source === this.eventSource;
   }
 
   private async discoverPhysicalNetwork(generation: number): Promise<void> {

@@ -70,18 +70,44 @@ implements PhysicalNetworkEventSource {
       handler(handle);
     }
   }
+
+  emitUnavailable(): void {
+    const handler: (() => void) | undefined = this.unavailable;
+    if (this.registered && handler !== undefined) {
+      handler();
+    }
+  }
+
+  emitQueuedUnavailable(): void {
+    const handler: (() => void) | undefined = this.unavailable;
+    if (handler !== undefined) {
+      handler();
+    }
+  }
 }
 
 class FakePhysicalNetworkPlatform
 implements PhysicalNetworkPlatform {
-  readonly source: FakePhysicalNetworkEventSource =
-    new FakePhysicalNetworkEventSource();
   readonly cellular: connection.NetHandle = { netId: 10 };
   readonly wifi: connection.NetHandle = { netId: 20 };
   private defaultHandle: connection.NetHandle = this.cellular;
+  private sourceValue:
+    FakePhysicalNetworkEventSource | undefined = undefined;
+
+  get source(): FakePhysicalNetworkEventSource {
+    const source: FakePhysicalNetworkEventSource | undefined =
+      this.sourceValue;
+    if (source === undefined) {
+      throw new Error('physical event source is not created');
+    }
+    return source;
+  }
 
   createEventSource(): PhysicalNetworkEventSource {
-    return this.source;
+    const source: FakePhysicalNetworkEventSource =
+      new FakePhysicalNetworkEventSource();
+    this.sourceValue = source;
+    return source;
   }
 
   setDefault(handle: connection.NetHandle): void {
@@ -162,6 +188,29 @@ export default function harmonyNetworkMonitorTest(): void {
         expect(latest.netId).assertEqual(20);
         expect(latest.interfaceName).assertEqual('wlan0');
         expect(latest.dnsServers[0]).assertEqual('192.0.2.53');
+        await monitor.stop();
+      });
+
+    it('dropsUnavailableCallbackQueuedByPreviousEventSource',
+      0, async () => {
+        const sink: RecordingNetworkSink = new RecordingNetworkSink();
+        const platform: FakePhysicalNetworkPlatform =
+          new FakePhysicalNetworkPlatform();
+        const monitor: HarmonyNetworkMonitor =
+          new HarmonyNetworkMonitor(sink, platform);
+        await monitor.start();
+        const staleSource: FakePhysicalNetworkEventSource =
+          platform.source;
+        await monitor.stop();
+        await monitor.start();
+        const beforeStaleCallback: number = sink.snapshots.length;
+
+        staleSource.emitQueuedUnavailable();
+        await Promise.resolve();
+
+        expect(sink.snapshots.length).assertEqual(beforeStaleCallback);
+        expect(sink.snapshots[sink.snapshots.length - 1].available)
+          .assertTrue();
         await monitor.stop();
       });
   });

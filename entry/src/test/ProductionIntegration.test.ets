@@ -222,6 +222,7 @@ class RecordingEngine implements ProductionEngineBridge {
   expirePlatformCompletions: boolean = false;
   latestPhysicalNetwork:
     EnginePhysicalNetworkSnapshot | undefined = undefined;
+  networkChangeGate: Promise<void> | undefined = undefined;
 
   constructor(events: Array<string>) {
     this.events = events;
@@ -352,12 +353,17 @@ class RecordingEngine implements ProductionEngineBridge {
     generation: number,
     snapshot: EnginePhysicalNetworkSnapshot
   ): Promise<void> {
-    this.events.push('engine:network');
+    this.events.push('engine:network:begin');
     this.latestPhysicalNetwork = {
       available: snapshot.available,
       defaultRouteInterface: snapshot.defaultRouteInterface,
       dnsServers: snapshot.dnsServers.slice()
     };
+    const gate: Promise<void> | undefined = this.networkChangeGate;
+    if (gate !== undefined) {
+      await gate;
+    }
+    this.events.push('engine:network:end');
   }
 
   async stop(generation: number): Promise<void> {
@@ -445,15 +451,18 @@ class RecordingEngine implements ProductionEngineBridge {
 
 class RecordingNetworkMonitor implements ProductionNetworkMonitor {
   private readonly events: Array<string>;
+  private readonly sink: NetworkChangeSink;
   private running: boolean = false;
 
-  constructor(events: Array<string>) {
+  constructor(events: Array<string>, sink: NetworkChangeSink) {
     this.events = events;
+    this.sink = sink;
   }
 
   async start(): Promise<void> {
     this.events.push('network:start');
     this.running = true;
+    this.sink.networkChanged(NetworkSnapshot.offline(1));
   }
 
   async stop(): Promise<void> {
@@ -474,7 +483,7 @@ class RecordingNetworkFactory implements ProductionNetworkMonitorFactory {
   }
 
   create(sink: NetworkChangeSink): ProductionNetworkMonitor {
-    return new RecordingNetworkMonitor(this.events);
+    return new RecordingNetworkMonitor(this.events, sink);
   }
 }
 
@@ -657,6 +666,58 @@ export default function productionIntegrationTest(): void {
           .assertLess(events.indexOf('engine:watch:true'));
         expect(events.indexOf('engine:watch:true'))
           .assertLess(events.indexOf('network:start'));
+      });
+
+    it('waitsForInitialPhysicalDnsPropagationBeforeReadyAndLogin',
+      0, async () => {
+        const events: Array<string> = [];
+        const engine: RecordingEngine = new RecordingEngine(events);
+        let releaseNetworkChange: (() => void) | undefined = undefined;
+        engine.networkChangeGate =
+          new Promise<void>((resolve: () => void): void => {
+            releaseNetworkChange = resolve;
+          });
+        const coordinator: TailscaleApplicationCoordinator =
+          new TailscaleApplicationCoordinator(
+            engine,
+            new PlatformVpnBroker(
+              new RecordingConnectionProvider(events),
+              engine),
+            new SecureStorePlatformService(
+              new InMemorySecureStore()),
+            new RecordingNetworkFactory(events),
+            new AuthBrowserLauncher(
+              new RecordingLinkOpener(events)),
+            new FixedClock());
+        let initializationSettled: boolean = false;
+        const initialization: Promise<ProductionCoordinatorResult> =
+          coordinator.initialize('/private/state');
+        initialization.then((): void => {
+          initializationSettled = true;
+        });
+        await new Promise<void>((resolve: () => void): void => {
+          setTimeout(resolve, 0);
+        });
+
+        expect(events.indexOf('engine:network:begin') >= 0).assertTrue();
+        expect(events.indexOf('engine:network:end')).assertEqual(-1);
+        expect(initializationSettled).assertFalse();
+        expect(coordinator.snapshot().lifecycle)
+          .assertEqual(ProductionLifecyclePhase.StartingEngine);
+        const release: (() => void) | undefined = releaseNetworkChange;
+        if (release === undefined) {
+          throw new Error('initial network propagation gate was not installed');
+        }
+        release();
+
+        expect((await initialization).accepted).assertTrue();
+        expect(coordinator.snapshot().lifecycle)
+          .assertEqual(ProductionLifecyclePhase.Ready);
+        engine.networkChangeGate = undefined;
+        await coordinator.startFirstLogin();
+        expect(events.indexOf('engine:network:end'))
+          .assertLess(events.indexOf('engine:localapi'));
+        await coordinator.stop();
       });
 
     it('failsClosedWhenVpnCreationFinishesAfterTheNativeDeadline',

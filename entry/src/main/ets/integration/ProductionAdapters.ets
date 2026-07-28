@@ -171,7 +171,7 @@ implements ProductionEngineBridge {
       return await NativeEngineBridge.create(stateDirectory);
     } catch (error) {
       this.handlerRegistry.releaseOwner(this.handlerOwner);
-      throw error;
+      throw new Error('Native engine creation failed');
     }
   }
 

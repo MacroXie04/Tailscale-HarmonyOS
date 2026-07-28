@@ -242,6 +242,7 @@ EngineGenerationSource {
   private staleEventCountValue: number = 0;
   private latestNetworkValue: NetworkSnapshot =
     NetworkSnapshot.offline();
+  private networkPropagationGenerationValue: number = 0;
   private revisionValue: number = 0;
   private listener: ProductionSnapshotListener | undefined = undefined;
   private lastResultCodeValue: ProductionCoordinatorResultCode =
@@ -537,7 +538,8 @@ EngineGenerationSource {
     const generation: number = this.generationValue;
     this.networkTail = this.networkTail.then(
       async (): Promise<void> => {
-        if (this.lifecycleValue !== ProductionLifecyclePhase.Ready ||
+        if ((this.lifecycleValue !== ProductionLifecyclePhase.Ready &&
+          this.lifecycleValue !== ProductionLifecyclePhase.StartingEngine) ||
           generation !== this.generationValue) {
           this.touch();
           return;
@@ -566,6 +568,7 @@ EngineGenerationSource {
         if (!signalled || !routePolicy.accepted) {
           return;
         }
+        this.networkPropagationGenerationValue = generation;
         if (this.loginGenerationBoundValue) {
           await this.login.observeNetworkAvailable(snapshot.available);
         }
@@ -698,7 +701,7 @@ EngineGenerationSource {
           return this.engine.start(generation);
         });
     if (!started) {
-      if (this.lifecycleValue !== ProductionLifecyclePhase.FailedClosed) {
+      if (!this.isFailedClosedLifecycle()) {
         await this.stopFailedInitialization(
           ProductionCoordinatorResultCode.EngineStartFailed);
       }
@@ -725,6 +728,15 @@ EngineGenerationSource {
       return this.recordRejected(
         ProductionCoordinatorResultCode.NetworkMonitorFailed,
         'Physical-network monitoring could not start');
+    }
+    await this.networkTail;
+    if (this.networkPropagationGenerationValue !== generation ||
+      this.isFailedClosedLifecycle()) {
+      await this.stopFailedInitialization(
+        ProductionCoordinatorResultCode.NetworkMonitorFailed);
+      return this.recordRejected(
+        ProductionCoordinatorResultCode.NetworkMonitorFailed,
+        'Initial physical interface and DNS state did not reach the engine');
     }
 
     this.lifecycleValue = ProductionLifecyclePhase.Ready;
@@ -1322,10 +1334,16 @@ EngineGenerationSource {
     this.engineStopPromise = undefined;
     this.engineDestroyPromise = undefined;
     this.vpnReleasePromise = undefined;
+    this.networkPropagationGenerationValue = 0;
   }
 
   private canBeginLoginGeneration(): boolean {
-    return this.generationValue > 0;
+    return this.generationValue > 0 &&
+      this.networkPropagationGenerationValue === this.generationValue;
+  }
+
+  private isFailedClosedLifecycle(): boolean {
+    return this.lifecycleValue === ProductionLifecyclePhase.FailedClosed;
   }
 
   private isReadyAndBound(): boolean {
