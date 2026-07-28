@@ -15,23 +15,22 @@ import (
 const notificationQueueCapacity = 64
 
 type normalizedNotification struct {
-	key  string
-	json []byte
+	key         string
+	json        []byte
+	coalescible bool
 }
 
 type coalescingNotificationQueue struct {
 	mu sync.Mutex
 
-	order   []string
-	pending map[string][]byte
+	pending []normalizedNotification
 	wake    chan struct{}
 	closed  bool
 }
 
 func newCoalescingNotificationQueue() *coalescingNotificationQueue {
 	return &coalescingNotificationQueue{
-		pending: make(map[string][]byte),
-		wake:    make(chan struct{}, 1),
+		wake: make(chan struct{}, 1),
 	}
 }
 
@@ -44,15 +43,36 @@ func (queue *coalescingNotificationQueue) push(event normalizedNotification) {
 		queue.mu.Unlock()
 		return
 	}
-	if _, exists := queue.pending[event.key]; !exists {
-		if len(queue.order) == notificationQueueCapacity {
-			evicted := queue.order[0]
-			queue.order = queue.order[1:]
-			delete(queue.pending, evicted)
+	event.json = append([]byte(nil), event.json...)
+	if event.coalescible {
+		for index := len(queue.pending) - 1; index >= 0; index-- {
+			queued := queue.pending[index]
+			if queued.coalescible && queued.key == event.key {
+				copy(queue.pending[index:], queue.pending[index+1:])
+				queue.pending = queue.pending[:len(queue.pending)-1]
+				break
+			}
 		}
-		queue.order = append(queue.order, event.key)
 	}
-	queue.pending[event.key] = append([]byte(nil), event.json...)
+	if len(queue.pending) == notificationQueueCapacity {
+		eviction := -1
+		for index, queued := range queue.pending {
+			if queued.coalescible {
+				eviction = index
+				break
+			}
+		}
+		if eviction < 0 {
+			if event.coalescible {
+				queue.mu.Unlock()
+				return
+			}
+			eviction = 0
+		}
+		copy(queue.pending[eviction:], queue.pending[eviction+1:])
+		queue.pending = queue.pending[:len(queue.pending)-1]
+	}
+	queue.pending = append(queue.pending, event)
 	queue.mu.Unlock()
 	select {
 	case queue.wake <- struct{}{}:
@@ -65,13 +85,12 @@ func (queue *coalescingNotificationQueue) pop(
 ) ([]byte, bool) {
 	for {
 		queue.mu.Lock()
-		if len(queue.order) != 0 {
-			key := queue.order[0]
-			queue.order = queue.order[1:]
-			payload := queue.pending[key]
-			delete(queue.pending, key)
+		if len(queue.pending) != 0 {
+			event := queue.pending[0]
+			copy(queue.pending, queue.pending[1:])
+			queue.pending = queue.pending[:len(queue.pending)-1]
 			queue.mu.Unlock()
-			return payload, true
+			return event.json, true
 		}
 		closed := queue.closed
 		queue.mu.Unlock()
@@ -90,7 +109,6 @@ func (queue *coalescingNotificationQueue) close() {
 	queue.mu.Lock()
 	queue.closed = true
 	queue.pending = nil
-	queue.order = nil
 	queue.mu.Unlock()
 	select {
 	case queue.wake <- struct{}{}:
@@ -222,8 +240,9 @@ func normalizeNotification(
 		payload, err := json.Marshal(values)
 		if err == nil {
 			events = append(events, normalizedNotification{
-				key:  key,
-				json: payload,
+				key:         key,
+				json:        payload,
+				coalescible: canCoalesceNormalizedNotification(key),
 			})
 		}
 	}
@@ -276,4 +295,20 @@ func normalizeNotification(
 		})
 	}
 	return events
+}
+
+func canCoalesceNormalizedNotification(key string) bool {
+	switch key {
+	case "BackendStateChanged",
+		"PrefsChanged",
+		"NetMapChanged",
+		"EngineStatusChanged",
+		"HealthChanged",
+		"LoginProfilesChanged":
+		return true
+	case "BrowseToURL", "Error":
+		return false
+	default:
+		return false
+	}
 }

@@ -271,6 +271,20 @@ ts_result ts_engine_network_changed(ts_engine *engine)
     return TS_RESULT_NOT_SUPPORTED;
 }
 
+ts_result ts_engine_network_changed_v2(
+    ts_engine *engine,
+    const uint8_t *snapshot_json,
+    size_t snapshot_json_length)
+{
+    if (engine == nullptr || snapshot_json == nullptr || snapshot_json_length == 0U) {
+        return TS_RESULT_INVALID_ARGUMENT;
+    }
+    if (snapshot_json_length > TS_PHYSICAL_NETWORK_MAX_SNAPSHOT_LENGTH) {
+        return TS_RESULT_LIMIT_EXCEEDED;
+    }
+    return TS_RESULT_NOT_SUPPORTED;
+}
+
 ts_result ts_engine_localapi(
     ts_engine *engine,
     const char *method,

@@ -394,8 +394,10 @@ class EngineEventDispatcher
 
     void SetGeneration(uint32_t generation)
     {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const uint32_t previous = generation_.load(std::memory_order_acquire);
         generation_.store(generation, std::memory_order_release);
-        if (generation == 0)
+        if (generation != previous)
         {
             queue_.Clear();
         }
@@ -889,10 +891,14 @@ class EngineBridge
             {
                 return;
             }
+            std::vector<uint8_t> payload(json, json + json_length);
             EngineEvent event;
-            event.generation = bridge->active_generation_.load(std::memory_order_acquire);
-            event.type = EngineEventType::StateChanged;
-            event.payload.assign(json, json + json_length);
+            if (!BuildNormalizedNotificationEvent(
+                    bridge->active_generation_.load(std::memory_order_acquire),
+                    std::move(payload), event))
+            {
+                return;
+            }
             bridge->event_dispatcher_.Enqueue(std::move(event));
         }
         catch (...)
@@ -1199,7 +1205,10 @@ class EngineBridge
         case EngineOperation::NetworkChanged:
             if (RequireGeneration(context->generation, context))
             {
-                context->result_code = ts_engine_network_changed(engine_);
+                context->result_code = ts_engine_network_changed_v2(
+                    engine_,
+                    context->body.empty() ? nullptr : context->body.data(),
+                    context->body.size());
             }
             break;
         case EngineOperation::Stop:
@@ -1672,7 +1681,29 @@ napi_value EngineDetachTun(napi_env env, napi_callback_info info)
 
 napi_value EngineNetworkChanged(napi_env env, napi_callback_info info)
 {
-    return QueueGenerationOnlyOperation(env, info, EngineOperation::NetworkChanged);
+    size_t count = 2;
+    napi_value arguments[2] = {nullptr, nullptr};
+    EngineBridgeEnvironment *environment = nullptr;
+    uint32_t generation = 0;
+    auto *context = new (std::nothrow) AsyncEngineContext();
+    if (context == nullptr)
+    {
+        return ThrowNativeError(env, "ERR_TS_ENGINE_OUT_OF_MEMORY",
+                                "could not allocate network-change operation");
+    }
+    context->operation = EngineOperation::NetworkChanged;
+    if (!ReadCallbackArguments(env, info, 2, &count, arguments, &environment) || count != 2 ||
+        !ReadUint32(env, arguments[0], 1, std::numeric_limits<uint32_t>::max(), &generation) ||
+        !ReadUint8Array(env, arguments[1], TS_PHYSICAL_NETWORK_MAX_SNAPSHOT_LENGTH,
+                        &context->body) ||
+        context->body.empty())
+    {
+        delete context;
+        return ThrowTypeError(
+            env, "engineNetworkChanged requires generation and a bounded snapshot Uint8Array");
+    }
+    context->generation = generation;
+    return QueueEngineOperation(env, environment, context);
 }
 
 napi_value EngineStop(napi_env env, napi_callback_info info)

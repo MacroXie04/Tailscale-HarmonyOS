@@ -6,7 +6,7 @@ revision to a temporary work tree, validates every patch hash from
 `series.json`, applies the series, and validates the resulting Git tree before
 compiling.
 
-The series does two narrowly scoped things:
+The series does three narrowly scoped things:
 
 1. classifies the explicit `openharmony` build tag independently from
    `runtime.GOOS == "linux"`, supplies injected/polling netmon and a fail-closed
@@ -14,7 +14,9 @@ The series does two narrowly scoped things:
    `SO_MARK`, and ethtool behavior;
 2. selects mobile memory/batching behavior and excludes Linux GRO and peer-MTU
    paths while keeping the injected `router.Router`, `dns.OSConfigurator`,
-   userspace WireGuard, netstack, MagicDNS, direct UDP, and DERP components.
+   userspace WireGuard, netstack, MagicDNS, direct UDP, and DERP components;
+3. uses the explicit OpenHarmony platform identity for client-route defaults,
+   DNS manager/link-change behavior, and encrypted-state host metadata.
 
 Do not apply these patches in place to `third_party/tailscale`. Use
 `scripts/build-tailscale-engine.sh`, which verifies the pinned commit and

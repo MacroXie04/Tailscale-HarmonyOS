@@ -1,3 +1,4 @@
+import { util } from '@kit.ArkTS';
 import nativeEngine from 'libtailscale_harmony.so';
 
 export type EngineEventType = 'log' | 'stateChanged';
@@ -54,6 +55,19 @@ export interface LocalApiResponse {
   statusCode: number;
   contentType: string;
   body: Uint8Array;
+}
+
+export interface EnginePhysicalNetworkSnapshot {
+  available: boolean;
+  defaultRouteInterface: string;
+  dnsServers: Array<string>;
+}
+
+interface PhysicalNetworkSnapshotWire {
+  schema: number;
+  available: boolean;
+  defaultRouteInterface: string;
+  dnsServers: Array<string>;
 }
 
 interface RawEngineEvent {
@@ -154,8 +168,26 @@ export class NativeEngineBridge {
     return nativeEngine.engineWatchNotifications(generation, enabled);
   }
 
-  static networkChanged(generation: number): Promise<void> {
-    return nativeEngine.engineNetworkChanged(generation);
+  static encodePhysicalNetworkSnapshot(
+    snapshot: EnginePhysicalNetworkSnapshot
+  ): Uint8Array {
+    const wire: PhysicalNetworkSnapshotWire = {
+      schema: 1,
+      available: snapshot.available,
+      defaultRouteInterface: snapshot.defaultRouteInterface,
+      dnsServers: snapshot.dnsServers.slice()
+    };
+    return new util.TextEncoder().encodeInto(JSON.stringify(wire));
+  }
+
+  static networkChanged(
+    generation: number,
+    snapshot: EnginePhysicalNetworkSnapshot
+  ): Promise<void> {
+    return nativeEngine.engineNetworkChanged(
+      generation,
+      NativeEngineBridge.encodePhysicalNetworkSnapshot(snapshot)
+    );
   }
 
   static stop(generation: number): Promise<void> {

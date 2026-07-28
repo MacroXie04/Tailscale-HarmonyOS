@@ -221,7 +221,30 @@ func ts_engine_network_changed(handle *C.ts_engine) (result C.ts_result) {
 	if state == nil {
 		return C.ts_result(resultInvalidArgument)
 	}
-	return C.ts_result(state.networkChanged())
+	return C.ts_result(state.networkChanged(nil))
+}
+
+//export ts_engine_network_changed_v2
+func ts_engine_network_changed_v2(
+	handle *C.ts_engine,
+	snapshotJSON *C.uint8_t,
+	snapshotLength C.size_t,
+) (result C.ts_result) {
+	result = C.ts_result(resultSystemError)
+	state := engineFromHandle(handle)
+	defer recoverEngineBoundary(state, &result)
+	if state == nil || snapshotJSON == nil || snapshotLength == 0 {
+		return C.ts_result(resultInvalidArgument)
+	}
+	if uint64(snapshotLength) > maximumPhysicalNetworkLength {
+		return C.ts_result(resultLimitExceeded)
+	}
+	payload := C.GoBytes(unsafe.Pointer(snapshotJSON), C.int(snapshotLength))
+	snapshot, err := parsePhysicalNetworkSnapshot(payload)
+	if err != nil {
+		return C.ts_result(resultInvalidArgument)
+	}
+	return C.ts_result(state.networkChanged(&snapshot))
 }
 
 //export ts_engine_localapi_go

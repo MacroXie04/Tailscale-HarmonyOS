@@ -147,7 +147,8 @@ export const engineLocalApi:
    timeoutMs: number) => Promise<NativeLocalApiResponse>;
 export const engineWatchNotifications:
   (generation: number, enabled: boolean) => Promise<void>;
-export const engineNetworkChanged: (generation: number) => Promise<void>;
+export const engineNetworkChanged:
+  (generation: number, snapshot: Uint8Array) => Promise<void>;
 export const engineStop: (generation: number) => Promise<void>;
 export const engineDestroy: (generation: number) => Promise<void>;
 

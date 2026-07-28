@@ -1,3 +1,121 @@
+diff --git a/ipn/prefs.go b/ipn/prefs.go
+index 91ef16a..27aad7e 100644
+--- a/ipn/prefs.go
++++ b/ipn/prefs.go
+@@ -745,7 +745,7 @@ func NewPrefs() *Prefs {
+ 			Apply: opt.Bool("unset"),
+ 		},
+ 	}
+-	p.RouteAll = p.DefaultRouteAll(runtime.GOOS)
++	p.RouteAll = p.defaultRouteAllForPlatform(runtime.GOOS, version.IsOpenHarmony())
+ 	return p
+ }
+ 
+@@ -776,6 +776,10 @@ func (p *Prefs) ControlURLOrDefault(polc policyclient.Client) string {
+ 	return DefaultControlURL
+ }
+ 
++func (p *Prefs) defaultRouteAllForPlatform(goos string, isOpenHarmony bool) bool {
++	return isOpenHarmony || p.DefaultRouteAll(goos)
++}
++
+ // DefaultRouteAll returns the default value of [Prefs.RouteAll] as a function
+ // of the platform it's running on.
+ func (p *Prefs) DefaultRouteAll(goos string) bool {
+diff --git a/ipn/prefs_test.go b/ipn/prefs_test.go
+index 2371642..775fbfa 100644
+--- a/ipn/prefs_test.go
++++ b/ipn/prefs_test.go
+@@ -33,6 +33,29 @@ func fieldsOf(t reflect.Type) (fields []string) {
+ 	return
+ }
+ 
++func TestDefaultRouteAllPlatforms(t *testing.T) {
++	prefs := new(Prefs)
++	for _, test := range []struct {
++		goos          string
++		isOpenHarmony bool
++		want          bool
++	}{
++		{"linux", false, false},
++		{"windows", false, true},
++		{"ios", false, true},
++		{"linux", true, true},
++	} {
++		got := prefs.defaultRouteAllForPlatform(
++			test.goos,
++			test.isOpenHarmony,
++		)
++		if got != test.want {
++			t.Errorf("defaultRouteAllForPlatform(%q, %v) = %v, want %v",
++				test.goos, test.isOpenHarmony, got, test.want)
++		}
++	}
++}
++
+ func TestPrefsEqual(t *testing.T) {
+ 	tstest.PanicOnLog()
+ 
+diff --git a/ipn/ipnlocal/local.go b/ipn/ipnlocal/local.go
+index b5a0a35..f241d63 100644
+--- a/ipn/ipnlocal/local.go
++++ b/ipn/ipnlocal/local.go
+@@ -8325,10 +8325,15 @@ var (
+ 	metricIPForwardingCheckError = clientmetric.NewCounter("localbackend_ip_forwarding_check_error")
+ )
+ 
++func platformStateAlwaysEncrypted(goos string, isOpenHarmony bool) bool {
++	return isOpenHarmony || goos == "android" || goos == "ios"
++}
++
+ func (b *LocalBackend) stateEncrypted() opt.Bool {
++	if platformStateAlwaysEncrypted(runtime.GOOS, version.IsOpenHarmony()) {
++		return opt.NewBool(true)
++	}
+ 	switch runtime.GOOS {
+-	case "android", "ios":
+-		return opt.NewBool(true)
+ 	case "darwin":
+ 		switch {
+ 		case version.IsMacAppStore():
+diff --git a/ipn/ipnlocal/state_encryption_test.go b/ipn/ipnlocal/state_encryption_test.go
+new file mode 100644
+index 0000000..4ea1789
+--- /dev/null
++++ b/ipn/ipnlocal/state_encryption_test.go
+@@ -0,0 +1,31 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++package ipnlocal
++
++import "testing"
++
++func TestPlatformStateAlwaysEncrypted(t *testing.T) {
++	for _, test := range []struct {
++		name          string
++		goos          string
++		isOpenHarmony bool
++		want          bool
++	}{
++		{"linux", "linux", false, false},
++		{"android", "android", false, true},
++		{"ios", "ios", false, true},
++		{"openharmony", "linux", true, true},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			got := platformStateAlwaysEncrypted(
++				test.goos,
++				test.isOpenHarmony,
++			)
++			if got != test.want {
++				t.Fatalf("platformStateAlwaysEncrypted(%q, %v) = %v, want %v",
++					test.goos, test.isOpenHarmony, got, test.want)
++			}
++		})
++	}
++}
++
 diff --git a/net/tstun/wrap.go b/net/tstun/wrap.go
 index cd75aff..4ca5f92 100644
 --- a/net/tstun/wrap.go
@@ -139,12 +257,27 @@ diff --git a/wgengine/userspace.go b/wgengine/userspace.go
 index 23edf30..db2b4b2 100644
 --- a/wgengine/userspace.go
 +++ b/wgengine/userspace.go
+@@ -307,7 +307,14 @@ func NewFakeUserspaceEngine(logf logger.Logf, opts ...any) (Engine, error) {
+ 	}
+ 	logf("Starting userspace WireGuard engine (with fake TUN device)")
+ 	return NewUserspaceEngine(logf, conf)
+ }
+ 
++func userspacePlatformOS(goos string, isOpenHarmony bool) string {
++	if isOpenHarmony {
++		return "openHarmony"
++	}
++	return goos
++}
++
+ // NewUserspaceEngine creates the named tun device and returns a
+ // Tailscale Engine running on it.
 @@ -413,7 +413,7 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error)
  	conf.Dialer.SetTUNName(tunName)
  	conf.Dialer.SetNetMon(e.netMon)
  	conf.Dialer.SetBus(e.eventBus)
 -	e.dns = dns.NewManager(logf, conf.DNS, e.health, conf.Dialer, fwdDNSLinkSelector{e, tunName}, conf.ControlKnobs, runtime.GOOS, e.eventBus)
-+	e.dns = dns.NewManager(logf, conf.DNS, e.health, conf.Dialer, fwdDNSLinkSelector{e, tunName}, conf.ControlKnobs, version.OS(), e.eventBus)
++	e.dns = dns.NewManager(logf, conf.DNS, e.health, conf.Dialer, fwdDNSLinkSelector{e, tunName}, conf.ControlKnobs, userspacePlatformOS(runtime.GOOS, version.IsOpenHarmony()), e.eventBus)
  
  	// TODO: there's probably a better place for this
  	sockstats.SetNetMon(e.netMon)
@@ -153,7 +286,45 @@ index 23edf30..db2b4b2 100644
  	// TODO: On Android, Darwin-tailscaled, and openbsd, why do we need this?
  	if delta.RebindLikelyRequired && up {
 -		switch runtime.GOOS {
-+		switch version.OS() {
- 		case "linux", "android", "ios", "darwin", "openbsd":
++		switch userspacePlatformOS(runtime.GOOS, version.IsOpenHarmony()) {
+-		case "linux", "android", "ios", "darwin", "openbsd":
++		case "linux", "android", "ios", "darwin", "openbsd", "openHarmony":
  			e.wgLock.Lock()
  			dnsCfg := e.lastDNSConfig
+diff --git a/wgengine/userspace_platform_test.go b/wgengine/userspace_platform_test.go
+new file mode 100644
+index 0000000..bd6ad6f
+--- /dev/null
++++ b/wgengine/userspace_platform_test.go
+@@ -0,0 +1,30 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++package wgengine
++
++import "testing"
++
++func TestUserspacePlatformOS(t *testing.T) {
++	tests := []struct {
++		name          string
++		goos          string
++		isOpenHarmony bool
++		want          string
++	}{
++		{"linux", "linux", false, "linux"},
++		{"ios", "ios", false, "ios"},
++		{"darwin", "darwin", false, "darwin"},
++		{"openharmony", "linux", true, "openHarmony"},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			got := userspacePlatformOS(test.goos, test.isOpenHarmony)
++			if got != test.want {
++				t.Fatalf(
++					"userspacePlatformOS(%q, %v) = %q, want %q",
++					test.goos, test.isOpenHarmony, got, test.want,
++				)
++			}
++		})
++	}
++}

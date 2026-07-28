@@ -28,12 +28,15 @@ const (
 )
 
 const (
-	maximumStateDirectoryLength   = 4096
-	maximumLocalAPIMethodLength   = 16
-	maximumLocalAPIPathLength     = 2048
-	maximumLocalAPIBodyLength     = 1024 * 1024
-	maximumLocalAPIResponseLength = 4 * 1024 * 1024
-	localAPIContentTypeCapacity   = 96
+	maximumStateDirectoryLength    = 4096
+	maximumLocalAPIMethodLength    = 16
+	maximumLocalAPIPathLength      = 2048
+	maximumLocalAPIBodyLength      = 1024 * 1024
+	maximumLocalAPIResponseLength  = 4 * 1024 * 1024
+	maximumPhysicalNetworkLength   = 64 * 1024
+	maximumPhysicalInterfaceLength = 128
+	maximumPhysicalDNSServers      = 16
+	localAPIContentTypeCapacity    = 96
 )
 
 const (

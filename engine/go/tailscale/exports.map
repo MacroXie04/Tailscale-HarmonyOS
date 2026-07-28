@@ -12,6 +12,7 @@
     ts_engine_detach_tun;
     ts_engine_watch_notifications;
     ts_engine_network_changed;
+    ts_engine_network_changed_v2;
     ts_engine_localapi;
     ts_engine_localapi_v1;
     ts_engine_stop;

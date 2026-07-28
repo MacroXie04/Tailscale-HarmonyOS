@@ -514,7 +514,7 @@ func (state *engineState) watchNotifications(enabled bool) int32 {
 	return resultOK
 }
 
-func (state *engineState) networkChanged() int32 {
+func (state *engineState) networkChanged(snapshot *physicalNetworkSnapshot) int32 {
 	state.lifecycle.Lock()
 	defer state.lifecycle.Unlock()
 
@@ -522,7 +522,15 @@ func (state *engineState) networkChanged() int32 {
 	if result != resultOK {
 		return result
 	}
-	runtimeState.monitor.InjectEvent()
+	if snapshot == nil {
+		runtimeState.monitor.InjectEvent()
+		return resultOK
+	}
+	applyPhysicalNetworkSnapshot(
+		*snapshot,
+		runtimeState.router,
+		runtimeState.monitor.InjectEvent,
+	)
 	return resultOK
 }
 

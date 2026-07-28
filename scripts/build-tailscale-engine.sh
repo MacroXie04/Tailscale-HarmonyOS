@@ -531,6 +531,7 @@ printf '%s\n' \
   ts_engine_localapi_v1 \
   ts_engine_mode \
   ts_engine_network_changed \
+  ts_engine_network_changed_v2 \
   ts_engine_set_platform_ready \
   ts_engine_set_tun_fd \
   ts_engine_start \

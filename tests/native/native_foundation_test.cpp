@@ -557,6 +557,27 @@ void TestEngineAbiStubLifecycleAndOwnership()
     RequireEqual(
         ts_engine_network_changed(engine), TS_RESULT_NOT_SUPPORTED,
         "stub must reject network changes explicitly");
+    constexpr char physical_network_json[] =
+        "{\"schema\":1,\"available\":true,\"defaultRouteInterface\":\"wlan0\","
+        "\"dnsServers\":[\"1.1.1.1\"]}";
+    RequireEqual(
+        ts_engine_network_changed_v2(
+            engine,
+            reinterpret_cast<const uint8_t *>(physical_network_json),
+            sizeof(physical_network_json) - 1U),
+        TS_RESULT_NOT_SUPPORTED,
+        "stub must reject physical-network snapshots explicitly");
+    RequireEqual(
+        ts_engine_network_changed_v2(engine, nullptr, 0U),
+        TS_RESULT_INVALID_ARGUMENT,
+        "physical-network snapshot bytes are required");
+    RequireEqual(
+        ts_engine_network_changed_v2(
+            engine,
+            reinterpret_cast<const uint8_t *>(physical_network_json),
+            TS_PHYSICAL_NETWORK_MAX_SNAPSHOT_LENGTH + 1U),
+        TS_RESULT_LIMIT_EXCEEDED,
+        "physical-network snapshot bound must be enforced");
 
     uint8_t *response = nullptr;
     size_t response_length = 0;

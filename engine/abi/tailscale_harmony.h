@@ -128,6 +128,7 @@ typedef struct ts_platform_callbacks {
 #define TS_LOCALAPI_MIN_TIMEOUT_MS 100U
 #define TS_LOCALAPI_MAX_TIMEOUT_MS 60000U
 #define TS_LOCALAPI_CONTENT_TYPE_CAPACITY 96U
+#define TS_PHYSICAL_NETWORK_MAX_SNAPSHOT_LENGTH (64U * 1024U)
 
 /*
  * Versioned LocalAPI request/response values. Every pointer is borrowed for
@@ -217,8 +218,21 @@ TS_HARMONY_API ts_result ts_engine_detach_tun(ts_engine *engine);
  */
 TS_HARMONY_API ts_result ts_engine_watch_notifications(ts_engine *engine, int32_t enabled);
 
-/* Coalesces a platform network-change signal into Tailscale's netmon. */
+/*
+ * Compatibility signal-only entry point. It retains the last validated
+ * physical DNS/default-route snapshot, if any.
+ */
 TS_HARMONY_API ts_result ts_engine_network_changed(ts_engine *engine);
+
+/*
+ * Atomically validates and stores a schema-1 physical network snapshot before
+ * injecting the change into netmon. The bounded JSON object contains
+ * available, defaultRouteInterface, and an IP-literal dnsServers array.
+ */
+TS_HARMONY_API ts_result ts_engine_network_changed_v2(
+    ts_engine *engine,
+    const uint8_t *snapshot_json,
+    size_t snapshot_json_length);
 
 /*
  * Request inputs are borrowed for this call and are never retained. On

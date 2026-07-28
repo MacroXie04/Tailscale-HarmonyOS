@@ -44,8 +44,11 @@ type platformCallbacks struct {
 
 	// Go sinks are used only by host unit tests. Production callbacks always
 	// live in the C-owned prefix copied by clonePlatformCallbacks.
-	testLogSink   func(int32, string)
-	testStateSink func([]byte)
+	testLogSink          func(int32, string)
+	testStateSink        func([]byte)
+	testReconfigureSink  func([]byte, []byte) error
+	testSecureSetSink    func(string, []byte) int32
+	testSecureDeleteSink func(string) int32
 }
 
 func clonePlatformCallbacks(callbacks *C.ts_platform_callbacks) (*platformCallbacks, int32) {
@@ -158,6 +161,12 @@ func (callbacks *platformCallbacks) protectSocket(fd int) error {
 }
 
 func (callbacks *platformCallbacks) reconfigure(routerJSON, dnsJSON []byte) error {
+	if callbacks != nil && callbacks.testReconfigureSink != nil {
+		return callbacks.testReconfigureSink(
+			append([]byte(nil), routerJSON...),
+			append([]byte(nil), dnsJSON...),
+		)
+	}
 	var routerPointer *C.uint8_t
 	if len(routerJSON) != 0 {
 		routerPointer = (*C.uint8_t)(unsafe.Pointer(&routerJSON[0]))
@@ -263,6 +272,30 @@ func (store *callbackStateStore) WriteState(key ipn.StateKey, value []byte) erro
 		return fmt.Errorf("%w: allocating state key", errSecureStore)
 	}
 	defer C.free(unsafe.Pointer(cKey))
+	if value == nil {
+		var result int32
+		if store.callbacks.testSecureDeleteSink != nil {
+			result = store.callbacks.testSecureDeleteSink(keyText)
+		} else {
+			result = int32(C.ts_harmony_secure_store_delete(
+				store.callbacks.cPointer(), cKey))
+		}
+		if result != int32(C.TS_RESULT_OK) {
+			return &platformError{result: result, op: "secure state delete"}
+		}
+		store.observedExisting.Store(true)
+		return nil
+	}
+
+	if store.callbacks.testSecureSetSink != nil {
+		result := store.callbacks.testSecureSetSink(
+			keyText, append([]byte(nil), value...))
+		if result != int32(C.TS_RESULT_OK) {
+			return &platformError{result: result, op: "secure state write"}
+		}
+		store.observedExisting.Store(true)
+		return nil
+	}
 	var valuePointer *C.uint8_t
 	if len(value) != 0 {
 		valuePointer = (*C.uint8_t)(unsafe.Pointer(&value[0]))

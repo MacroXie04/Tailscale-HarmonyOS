@@ -259,11 +259,15 @@ export class ExitNodeCandidateSet {
 
 export class ExitNodePreferencePatch {
   readonly ExitNodeID: string;
+  readonly ExitNodeIDSet: boolean;
   readonly ExitNodeAllowLANAccess: boolean;
+  readonly ExitNodeAllowLANAccessSet: boolean;
 
   constructor(stableNodeId: string, allowLanAccess: boolean) {
     this.ExitNodeID = stableNodeId;
+    this.ExitNodeIDSet = true;
     this.ExitNodeAllowLANAccess = allowLanAccess;
+    this.ExitNodeAllowLANAccessSet = true;
   }
 }
 

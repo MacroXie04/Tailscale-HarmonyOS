@@ -19,6 +19,8 @@ type platformRouter struct {
 	platformReady func() bool
 	routerConfig  *router.Config
 	dnsConfig     *dns.OSConfig
+	baseDNSConfig *dns.OSConfig
+	appliedActive bool
 	callback      *router.CallbackRouter
 }
 
@@ -31,14 +33,10 @@ func newPlatformRouter(
 		platformReady: platformReady,
 	}
 	adapter.callback = &router.CallbackRouter{
-		SetBoth:  adapter.setBoth,
-		SplitDNS: false,
-		GetBaseConfigFunc: func() (dns.OSConfig, error) {
-			// VpnConnection owns the complete resolver view. The base platform
-			// resolver is not exposed through the Stage-model VPN API.
-			return dns.OSConfig{}, dns.ErrGetBaseConfigNotSupported
-		},
-		InitialMTU: defaultTUNMTU,
+		SetBoth:           adapter.setBoth,
+		SplitDNS:          false,
+		GetBaseConfigFunc: adapter.getBaseConfig,
+		InitialMTU:        defaultTUNMTU,
 	}
 	return adapter
 }
@@ -48,23 +46,23 @@ func (adapter *platformRouter) setBoth(
 	dnsConfig *dns.OSConfig,
 ) error {
 	routerClone := routerConfig.Clone()
-	var dnsClone *dns.OSConfig
-	if dnsConfig != nil {
-		copy := *dnsConfig
-		copy.Hosts = cloneHostEntries(copy.Hosts)
-		copy.Nameservers = append([]netip.Addr(nil), copy.Nameservers...)
-		copy.SearchDomains = append(copy.SearchDomains[:0:0], copy.SearchDomains...)
-		copy.MatchDomains = append(copy.MatchDomains[:0:0], copy.MatchDomains...)
-		dnsClone = &copy
-	}
+	dnsClone := cloneDNSConfig(dnsConfig)
 
 	adapter.mu.Lock()
-	wasActive := configRequiresPlatform(adapter.routerConfig, adapter.dnsConfig)
 	adapter.routerConfig = routerClone
 	adapter.dnsConfig = dnsClone
 	adapter.mu.Unlock()
+	return nil
+}
 
-	isActive := configRequiresPlatform(routerClone, dnsClone)
+func (adapter *platformRouter) reconfigure() error {
+	adapter.mu.Lock()
+	routerConfig := adapter.routerConfig.Clone()
+	dnsConfig := cloneDNSConfig(adapter.dnsConfig)
+	wasActive := adapter.appliedActive
+	adapter.mu.Unlock()
+
+	isActive := configRequiresPlatform(routerConfig, dnsConfig)
 	if !isActive && !wasActive {
 		return nil
 	}
@@ -72,34 +70,36 @@ func (adapter *platformRouter) setBoth(
 		// There is nothing to clear when the platform has already been marked
 		// unavailable. The native owner tears down VpnConnection itself.
 		if !isActive {
+			adapter.mu.Lock()
+			adapter.appliedActive = false
+			adapter.mu.Unlock()
 			return nil
 		}
 		return errPlatformNotReady
 	}
-	return adapter.apply(routerClone, dnsClone)
+	if err := adapter.apply(routerConfig, dnsConfig); err != nil {
+		return err
+	}
+	adapter.mu.Lock()
+	adapter.appliedActive = isActive
+	adapter.mu.Unlock()
+	return nil
 }
 
-func (adapter *platformRouter) reconfigure() error {
+func (adapter *platformRouter) setBaseConfig(config *dns.OSConfig) {
 	adapter.mu.Lock()
-	routerConfig := adapter.routerConfig.Clone()
-	var dnsConfig *dns.OSConfig
-	if adapter.dnsConfig != nil {
-		copy := *adapter.dnsConfig
-		copy.Hosts = cloneHostEntries(copy.Hosts)
-		copy.Nameservers = append([]netip.Addr(nil), copy.Nameservers...)
-		copy.SearchDomains = append(copy.SearchDomains[:0:0], copy.SearchDomains...)
-		copy.MatchDomains = append(copy.MatchDomains[:0:0], copy.MatchDomains...)
-		dnsConfig = &copy
-	}
+	adapter.baseDNSConfig = cloneDNSConfig(config)
 	adapter.mu.Unlock()
+}
 
-	if !configRequiresPlatform(routerConfig, dnsConfig) {
-		return nil
+func (adapter *platformRouter) getBaseConfig() (dns.OSConfig, error) {
+	adapter.mu.Lock()
+	config := cloneDNSConfig(adapter.baseDNSConfig)
+	adapter.mu.Unlock()
+	if config == nil {
+		return dns.OSConfig{}, dns.ErrGetBaseConfigNotSupported
 	}
-	if !adapter.platformReady() {
-		return errPlatformNotReady
-	}
-	return adapter.apply(routerConfig, dnsConfig)
+	return *config, nil
 }
 
 func (adapter *platformRouter) apply(
@@ -139,14 +139,13 @@ func marshalRouterConfig(config *router.Config) ([]byte, error) {
 	if config == nil {
 		return json.Marshal(payload)
 	}
-	// These fields are Linux implementation details. Seeing any of them at
-	// the HarmonyOS boundary means platform classification regressed.
-	if config.SNATSubnetRoutes ||
-		config.StatefulFiltering ||
-		config.NetfilterMode != 0 ||
-		config.NetfilterKind != "" ||
-		config.RemoveCGNATDropRule {
-		return nil, errors.New("refusing Linux-only router configuration on HarmonyOS")
+	// LocalBackend populates Linux netfilter defaults even though the
+	// OpenHarmony build uses a callback router and never installs those rules.
+	// They are inert for a client-only configuration. Advertising this device
+	// as a subnet router is not implemented, so reject that capability rather
+	// than rejecting the harmless defaults present on every real config.
+	if len(config.SubnetRoutes) != 0 {
+		return nil, errors.New("subnet-router advertisement is unsupported on HarmonyOS")
 	}
 	payload.LocalAddrs = prefixesToStrings(config.LocalAddrs)
 	payload.Routes = prefixesToStrings(config.Routes)
@@ -214,6 +213,18 @@ func cloneHostEntries(entries []*dns.HostEntry) []*dns.HostEntry {
 		clone = append(clone, &copy)
 	}
 	return clone
+}
+
+func cloneDNSConfig(config *dns.OSConfig) *dns.OSConfig {
+	if config == nil {
+		return nil
+	}
+	copy := *config
+	copy.Hosts = cloneHostEntries(copy.Hosts)
+	copy.Nameservers = append([]netip.Addr(nil), copy.Nameservers...)
+	copy.SearchDomains = append(copy.SearchDomains[:0:0], copy.SearchDomains...)
+	copy.MatchDomains = append(copy.MatchDomains[:0:0], copy.MatchDomains...)
+	return &copy
 }
 
 func prefixesToStrings(prefixes []netip.Prefix) []string {

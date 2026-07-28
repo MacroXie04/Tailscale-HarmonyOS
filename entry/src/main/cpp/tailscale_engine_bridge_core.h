@@ -98,19 +98,45 @@ enum class EngineEventType
     StateChanged,
 };
 
+enum class EngineNotificationKind
+{
+    Unknown,
+    BackendStateChanged,
+    BrowseToURL,
+    PrefsChanged,
+    NetMapChanged,
+    EngineStatusChanged,
+    HealthChanged,
+    LoginProfilesChanged,
+    Error,
+};
+
 struct EngineEvent
 {
     uint32_t generation = 0;
     EngineEventType type = EngineEventType::Log;
+    EngineNotificationKind notification_kind = EngineNotificationKind::Unknown;
     int32_t log_level = 0;
     std::string message;
     std::vector<uint8_t> payload;
 };
 
 /*
+ * Validates the schema-1 normalized notification envelope and binds its
+ * embedded generation to the currently active native engine generation.
+ * Unknown future notification types remain deliverable but are never
+ * coalesced.
+ */
+bool BuildNormalizedNotificationEvent(uint32_t active_generation,
+                                      std::vector<uint8_t> payload,
+                                      EngineEvent &event);
+
+/*
  * Native callbacks may outpace ArkTS. Logs are bounded by dropping the oldest
- * queued log, while state snapshots for the same generation are coalesced to
- * the newest value. No borrowed callback memory enters this queue.
+ * queued log. Only idempotent snapshots with the same semantic type and
+ * generation are coalesced; edge-triggered notifications such as login URLs
+ * and errors retain their order. No borrowed callback memory enters this
+ * queue.
  */
 class BoundedEngineEventQueue
 {

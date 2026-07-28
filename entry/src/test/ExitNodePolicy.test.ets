@@ -53,11 +53,42 @@ export default function exitNodePolicyTest(): void {
       const patch: ExitNodePreferencePatch =
         candidates.selectionPatch('node-stable-b', true);
       expect(patch.ExitNodeID).assertEqual('node-stable-b');
+      expect(patch.ExitNodeIDSet).assertTrue();
       expect(patch.ExitNodeAllowLANAccess).assertTrue();
+      expect(patch.ExitNodeAllowLANAccessSet).assertTrue();
       const cleared: ExitNodePreferencePatch =
         ExitNodeCandidateSet.deselectionPatch();
       expect(cleared.ExitNodeID).assertEqual('');
+      expect(cleared.ExitNodeIDSet).assertTrue();
       expect(cleared.ExitNodeAllowLANAccess).assertFalse();
+      expect(cleared.ExitNodeAllowLANAccessSet).assertTrue();
+    });
+
+    it('masksEveryExitNodeAndLanPreferenceMutation', 0, () => {
+      const candidates: ExitNodeCandidateSet =
+        ExitNodeCandidateSet.fromSources([
+          source('node-stable-a', 'Exit')
+        ]);
+      const enableWithoutLan: ExitNodePreferencePatch =
+        candidates.selectionPatch('node-stable-a', false);
+      expect(enableWithoutLan.ExitNodeID).assertEqual('node-stable-a');
+      expect(enableWithoutLan.ExitNodeIDSet).assertTrue();
+      expect(enableWithoutLan.ExitNodeAllowLANAccess).assertFalse();
+      expect(enableWithoutLan.ExitNodeAllowLANAccessSet).assertTrue();
+
+      const enableWithLan: ExitNodePreferencePatch =
+        candidates.selectionPatch('node-stable-a', true);
+      expect(enableWithLan.ExitNodeID).assertEqual('node-stable-a');
+      expect(enableWithLan.ExitNodeIDSet).assertTrue();
+      expect(enableWithLan.ExitNodeAllowLANAccess).assertTrue();
+      expect(enableWithLan.ExitNodeAllowLANAccessSet).assertTrue();
+
+      const disable: ExitNodePreferencePatch =
+        ExitNodeCandidateSet.deselectionPatch();
+      expect(disable.ExitNodeID).assertEqual('');
+      expect(disable.ExitNodeIDSet).assertTrue();
+      expect(disable.ExitNodeAllowLANAccess).assertFalse();
+      expect(disable.ExitNodeAllowLANAccessSet).assertTrue();
     });
 
     it('rejectsDuplicateIdsAndUnavailableSelections', 0, () => {

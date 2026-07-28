@@ -13,6 +13,13 @@ uint32_t tailscale_harmony_c_header_smoke(void)
     callbacks.struct_size = (uint32_t)sizeof(callbacks);
     callbacks.abi_version = TS_HARMONY_ABI_VERSION_CURRENT;
     (void)engine;
+    ts_result (*network_changed_v1)(ts_engine *) = ts_engine_network_changed;
+    ts_result (*network_changed_v2)(
+        ts_engine *,
+        const uint8_t *,
+        size_t) = ts_engine_network_changed_v2;
+    (void)network_changed_v1;
+    (void)network_changed_v2;
     ts_probe_callbacks probe_callbacks = {0};
     probe_callbacks.struct_size = (uint32_t)sizeof(probe_callbacks);
     probe_callbacks.abi_version = TS_PROBE_ABI_VERSION_CURRENT;
