@@ -180,6 +180,12 @@ TS_HARMONY_API ts_result ts_engine_create(
     const char *state_directory,
     ts_engine **out_engine);
 
+/*
+ * A production HarmonyOS caller sets platform_ready to 1 before start. This
+ * permits the initial LocalBackend sockets to be protected before any VPN
+ * routes exist. Identity-free host diagnostics may omit this step because the
+ * OpenHarmony socket hook is not installed there.
+ */
 TS_HARMONY_API ts_result ts_engine_start(ts_engine *engine);
 
 /*

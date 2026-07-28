@@ -6,12 +6,13 @@ import "tailscale.com/net/netns"
 
 func installPlatformSocketHook(state *engineState) error {
 	netns.SetOpenHarmonyProtectFunc(func(fd int) error {
-		// Before platform readiness, LocalAPI writes and persisted active
-		// profiles are both gated. Allowing the initial bind mirrors the
-		// Android mobile backend; set_platform_ready performs DebugRebind
-		// synchronously so every socket used afterward is protected.
+		// VpnConnection.protect is valid before VpnConnection.create. The
+		// native owner must therefore install the platform callbacks and mark
+		// them ready before starting LocalBackend. Never permit an initial
+		// unprotected bind: it could become a recursive outer socket as soon
+		// as a default route is installed.
 		if !state.platformReady.Load() {
-			return nil
+			return errPlatformNotReady
 		}
 		return state.callbacks.protectSocket(fd)
 	})
